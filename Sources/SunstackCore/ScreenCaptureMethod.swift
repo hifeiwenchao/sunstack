@@ -1,0 +1,57 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+
+/// Capture methods in preferred order for a newly started device.
+enum ScreenCaptureMethod: CaseIterable {
+    case rawShell, rawExec, png
+
+    var arguments: [String] {
+        switch self {
+        case .rawShell: return ["shell", "-T", "screencap"]
+        case .rawExec: return ["exec-out", "screencap"]
+        case .png: return ["exec-out", "screencap", "-p"]
+        }
+    }
+
+    func decode(_ data: Data) throws -> CGImage {
+        switch self {
+        case .rawShell, .rawExec:
+            if let image = Self.decodeRawFrame(data) { return image }
+        case .png:
+            try Self.validatePNG(data)
+            let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            if let source = CGImageSourceCreateWithData(data as CFData, nil),
+               let image = CGImageSourceCreateImageAtIndex(source, 0, options) { return image }
+        }
+        throw SunstackError("无法读取安卓画面。")
+    }
+
+    static func validatePNG(_ data: Data) throws {
+        guard data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else {
+            throw SunstackError("模拟器未返回有效的 PNG 画面。")
+        }
+    }
+
+    private static func decodeRawFrame(_ data: Data) -> CGImage? {
+        // Android 15 screencap sends four little-endian UInt32s followed by tightly packed RGBA rows.
+        let headerSize = 16
+        guard data.count >= headerSize else { return nil }
+        let (width, height, pixelFormat, colorSpaceID) = data.withUnsafeBytes { bytes in
+            func value(at offset: Int) -> UInt32 {
+                UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
+            return (value(at: 0), value(at: 4), value(at: 8), value(at: 12))
+        }
+        guard pixelFormat == 1, (1...8192).contains(width), (1...8192).contains(height) else { return nil }
+        let bytesPerRow = Int(width) * 4
+        guard data.count == headerSize + bytesPerRow * Int(height) else { return nil }
+        let colorSpaceName = colorSpaceID == 2 ? CGColorSpace.displayP3 : CGColorSpace.sRGB
+        guard let colorSpace = CGColorSpace(name: colorSpaceName),
+              let provider = CGDataProvider(data: data.dropFirst(headerSize) as CFData) else { return nil }
+        return CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: bytesPerRow, space: colorSpace,
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+}
