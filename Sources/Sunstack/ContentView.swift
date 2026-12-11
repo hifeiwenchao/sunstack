@@ -48,7 +48,7 @@ struct ContentView: View {
         .sheet(isPresented: $showsNewInstance) { newInstanceSheet }
         .sheet(isPresented: $showArchives) { ArchiveList(model: model) }
         .sheet(item: $instanceToRename) { renameInstanceSheet($0) }
-        .confirmationDialog("删除实例", isPresented: $showsRemoveConfirmation, titleVisibility: .visible,
+        .confirmationDialog("归档或删除实例", isPresented: $showsRemoveConfirmation, titleVisibility: .visible,
                             presenting: instanceToRemove) { instance in
             Button("归档并保留数据") {
                 model.removeInstance(instance.id, deleteData: false)
@@ -58,7 +58,7 @@ struct ContentView: View {
             }
             Button("取消", role: .cancel) {}
         } message: { instance in
-            Text("删除「\(instance.name)」会释放它的端口。选择同时删除安卓数据会移除其中的应用和文件。")
+            Text("归档或删除「\(instance.name)」都会释放它的端口。删除安卓数据会移除其中的应用和文件。")
         }
         .sheet(isPresented: Binding(
             get: { model.setupPlan != nil },
@@ -82,6 +82,7 @@ struct ContentView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
             Spacer()
+            DevicePairMenu(model: model, store: model.devicePairs, tile: tile)
             Button(action: model.showData) {
                 Label("数据目录", systemImage: "folder")
             }
@@ -115,11 +116,7 @@ struct ContentView: View {
             HStack {
                 sectionTitle("安卓实例", symbol: "square.stack.3d.up")
                 Spacer()
-                Button {
-                    newName = ""
-                    newInstanceError = nil
-                    showsNewInstance = true
-                } label: {
+                Button(action: showNewInstance) {
                     Label("新建", systemImage: "plus")
                 }
                 .buttonStyle(.bordered)
@@ -139,6 +136,15 @@ struct ContentView: View {
                 .padding(.bottom, 12)
             }
             Divider()
+            InstanceBackupFeedback(model: model)
+            Button {
+                InstanceBackupActions.restore(using: model)
+            } label: {
+                Label("导入实例备份…", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(.borderless)
+            .disabled(model.busy || model.backupProgress != nil)
+            .padding(.top, 10)
             Button { showArchives = true } label: {
                 Label("已归档（\(model.archived.count)）", systemImage: "archivebox")
             }
@@ -222,10 +228,10 @@ struct ContentView: View {
         .contextMenu {
             Button("重命名…") { showRename(instance) }
                 .disabled(model.busy || occupied)
-            if model.instances.first?.id != instance.id {
-                Button("归档或删除…") { showRemove(instance) }
-                    .disabled(!model.canRemoveInstance(instance.id))
-            }
+            Button("导出实例备份…") { InstanceBackupActions.export(instance, using: model) }
+                .disabled(!model.canExportInstanceBackup(instance.id))
+            Button("归档或删除…") { showRemove(instance) }
+                .disabled(!model.canRemoveInstance(instance.id))
         }
     }
 
@@ -251,6 +257,12 @@ struct ContentView: View {
     private func showRename(_ instance: ManagedInstance) {
         newName = instance.name
         instanceToRename = instance
+    }
+
+    private func showNewInstance() {
+        newName = ""
+        newInstanceError = nil
+        showsNewInstance = true
     }
 
     private func showRemove(_ instance: ManagedInstance) {
@@ -318,13 +330,32 @@ struct ContentView: View {
         .onAppear { isNameFocused = true }
     }
 
+    @ViewBuilder
     private var detailPanel: some View {
-        let instance = model.selectedInstance
+        if let instance = model.selectedInstance {
+            instanceDetail(instance)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                environmentFeedback
+                VStack(spacing: 12) {
+                    Image(systemName: "iphone").font(.largeTitle).foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text("还没有安卓实例").font(.headline)
+                    Button("新建实例", action: showNewInstance)
+                        .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .padding(12)
+        }
+    }
+
+    private func instanceDetail(_ instance: ManagedInstance) -> some View {
         let state = model.state(for: instance.id)
 
         return VStack(alignment: .leading, spacing: 10) {
             instanceHeader(instance, state: state)
-            feedback(state)
+            feedback(state, id: instance.id)
             if state.isRunning {
                 AndroidDeviceScreen(model: model, instanceID: instance.id, navigationRequest: navigationRequest)
                     .id(instance.id)
@@ -352,14 +383,12 @@ struct ContentView: View {
                 Menu {
                     Button("重命名…") { showRename(instance) }
                         .disabled(model.busy || state.operation != nil)
-                    if model.instances.first?.id != instance.id {
-                        Button("归档或删除…") { showRemove(instance) }
-                            .disabled(!model.canRemoveInstance(instance.id))
-                    }
+                    Button("归档或删除…") { showRemove(instance) }
+                        .disabled(!model.canRemoveInstance(instance.id))
                     Divider()
                     Button("活动记录…") { showsActivity = true }
                     Button("打开模拟器日志") { model.openEmulatorLog(instance.id) }
-                        .disabled(!FileManager.default.fileExists(atPath: model.emulatorLog(instance.id).path))
+                        .disabled(!model.hasEmulatorLog(instance.id))
                 } label: {
                     Image(systemName: "ellipsis.circle").accessibilityLabel("实例管理与日志")
                 }
@@ -466,7 +495,7 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private func feedback(_ state: InstanceState) -> some View {
+    private var environmentFeedback: some View {
         if model.installingEnvironment {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -506,6 +535,12 @@ struct ContentView: View {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
             }
         }
+    }
+
+    @ViewBuilder
+    private func feedback(_ state: InstanceState, id: UUID) -> some View {
+        environmentFeedback
+        InstallationFeedback(model: model, instanceID: id)
 
         if let operation = state.operation {
             notice(operation, color: accent) {
@@ -646,7 +681,7 @@ struct ContentView: View {
                 Button("复制活动记录") { model.copyActivity(instance.id) }
                     .disabled(state.logs.isEmpty)
                 Button("打开模拟器日志") { model.openEmulatorLog(instance.id) }
-                    .disabled(!FileManager.default.fileExists(atPath: model.emulatorLog(instance.id).path))
+                    .disabled(!model.hasEmulatorLog(instance.id))
             }
             ScrollView {
                 if state.logs.isEmpty {

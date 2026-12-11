@@ -6,6 +6,7 @@ import Foundation
 @MainActor
 final class PreviewFrameCache {
     private final class Entry {
+        var consumers = Set<UUID>()
         var capture: Task<CGImage, Error>?
         weak var image: CGImage?
         var expires: ContinuousClock.Instant = .now
@@ -13,13 +14,19 @@ final class PreviewFrameCache {
 
     private var entries: [UUID: Entry] = [:]
 
-    func frame(for id: UUID, capture: @escaping () async throws -> CGImage) async throws -> CGImage {
+    func frame(for id: UUID, consumer: UUID, capture: @escaping () async throws -> CGImage) async throws -> CGImage {
         if let entry = entries[id] {
-            if let pending = entry.capture { return try await pending.value }
-            if entry.expires > .now, let image = entry.image { return image }
+            if let pending = entry.capture {
+                entry.consumers.insert(consumer)
+                return try await pending.value
+            }
+            if entry.expires > .now, let image = entry.image, entry.consumers.insert(consumer).inserted {
+                return image
+            }
         }
 
         let entry = Entry()
+        entry.consumers.insert(consumer)
         let task = Task { try await capture() }
         entry.capture = task
         entries[id] = entry

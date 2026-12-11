@@ -25,6 +25,8 @@ struct ArchiveList: View {
                             }
                         }
                         Spacer()
+                        Button("导出备份…") { InstanceBackupActions.export(item, using: model) }
+                            .disabled(!model.canExportInstanceBackup(item.id))
                         Button("恢复") {
                             model.restoreInstance(item.id)
                             if model.selectedID == item.id { dismiss() }
@@ -32,6 +34,7 @@ struct ArchiveList: View {
                     }
                 }
             }
+            InstanceBackupFeedback(model: model)
             if let error = model.error { Text(error).foregroundStyle(.red) }
         }
         .padding(20).frame(width: 400, height: 300)

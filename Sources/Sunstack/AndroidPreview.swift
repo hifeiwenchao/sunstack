@@ -31,16 +31,12 @@ struct AndroidPreview: View {
         case pointer(() async throws -> Void)
     }
 
-    private var shouldRefresh: Bool { ready && windowActivity != .hidden && scenePhase == .active }
+    private var shouldRefresh: Bool { refreshMode != .hidden }
 
-    private func refreshInterval(unchangedFrames: Int) -> Duration {
-        let isStatic = unchangedFrames >= 3
-        if lowRefresh { return .milliseconds(isStatic ? 1600 : 850) }
-        guard windowActivity == .key else { return .milliseconds(isStatic ? 1400 : 850) }
-        if let refreshAfterInputUntil, ContinuousClock.now < refreshAfterInputUntil {
-            return .milliseconds(65)
-        }
-        return .milliseconds(isStatic ? 750 : 350)
+    private var refreshMode: PreviewCadence.Mode {
+        guard ready, windowActivity != .hidden, scenePhase == .active else { return .hidden }
+        if lowRefresh { return .lowRefresh }
+        return windowActivity == .key ? .key : .visible
     }
 
     var body: some View {
@@ -116,10 +112,10 @@ struct AndroidPreview: View {
             let capturedRevision = inputRevision
             let pause: Duration
             do {
-                let captureStart = reportMetrics.map { _ in ContinuousClock.now }
+                let captureStart = ContinuousClock.now
                 let image = try await capture()
                 guard shouldRefresh, !Task.isCancelled else { return }
-                if let reportMetrics, let captureStart {
+                if let reportMetrics {
                     let capturedAt = ContinuousClock.now
                     sampleCaptures += 1
                     let elapsed = sampleStart.duration(to: capturedAt).secondsValue
@@ -141,13 +137,17 @@ struct AndroidPreview: View {
                     previousPixels = comparison.pixels
                 }
                 if matchesPrevious {
-                    unchangedFrames = min(unchangedFrames + 1, 3)
+                    unchangedFrames = min(unchangedFrames + 1, PreviewCadence.staticFrameThreshold)
                 } else {
                     frame = image
                     unchangedFrames = 0
                 }
                 captureError = nil
-                pause = refreshInterval(unchangedFrames: unchangedFrames)
+                let now = ContinuousClock.now
+                let recentlyInteracted = refreshAfterInputUntil.map { now < $0 } ?? false
+                guard let delay = PreviewCadence.delay(mode: refreshMode, unchangedFrames: unchangedFrames,
+                                                      recentlyInteracted: recentlyInteracted, work: captureStart.duration(to: now)) else { return }
+                pause = delay
             } catch {
                 guard shouldRefresh, !Task.isCancelled else { return }
                 frame = nil
@@ -184,19 +184,24 @@ struct AndroidPreview: View {
     }
 
     private func sendInput(_ action: @escaping () async throws -> Void) {
+        wakePreviewForInput()
         inputTask = Task {
             do {
                 try await action()
                 try Task.checkCancellation()
-                inputRevision += 1
-                refreshAfterInputUntil = ContinuousClock.now + .seconds(1)
-                refreshDelay?.cancel()
+                wakePreviewForInput()
             } catch {
                 if !Task.isCancelled { inputError = error.localizedDescription }
             }
             if !Task.isCancelled { inputTask = nil }
             if !Task.isCancelled { sendPendingInput() }
         }
+    }
+
+    private func wakePreviewForInput() {
+        inputRevision += 1
+        refreshAfterInputUntil = ContinuousClock.now + PreviewCadence.inputBoost
+        refreshDelay?.cancel()
     }
 
     private func enqueueText(_ text: String) {

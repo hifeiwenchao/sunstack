@@ -73,6 +73,16 @@ public actor AndroidRuntime {
     }
     public func rename(to name: String) { displayName = name }
 
+    public func diagnostics() async throws -> EmulatorDiagnostics {
+        try await requireOwned()
+        let display = try await adb(["shell", "wm", "size"], timeout: 4)
+        try Task.checkCancellation()
+        let emulator = RunningEmulator.find(avd: avdName, directory: avdDirectory, serialPort: port)
+        let pid = emulator.flatMap { $0.belongsToSDK(sdk) ? $0.pid : nil }
+        return EmulatorDiagnostics(display: EmulatorDisplay(output: display),
+                                   renderer: EmulatorDiagnostics.rendererFromLog(emulatorLog), pid: pid)
+    }
+
     private var avdHome: URL { root.appendingPathComponent("avd") }
     private var avdDirectory: URL { avdHome.appendingPathComponent(avdName + ".avd") }
     private var avdINI: URL { avdHome.appendingPathComponent(avdName + ".ini") }
@@ -302,9 +312,11 @@ public actor AndroidRuntime {
             throw SunstackError("无法检查实例路径：\(url.path)")
         }
     }
-    private func lockAVD() throws -> Int32 {
+    private func lockAVD() throws -> Int32 { try Self.lockAVD(at: avdDirectory) }
+
+    nonisolated static func lockAVD(at directory: URL) throws -> Int32 {
         // Android Emulator takes a flock on this file, including when it runs on a different port.
-        let lock = open(avdDirectory.appendingPathComponent("multiinstance.lock").path,
+        let lock = open(directory.appendingPathComponent("multiinstance.lock").path,
                         O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard lock >= 0 else { throw SunstackError("无法打开实例锁文件。") }
         var info = stat()
@@ -367,9 +379,10 @@ public actor AndroidRuntime {
         try await launch(info)
         return info
     }
-    public func installAPK(_ apk: URL) async throws {
+    @discardableResult public func installAPK(_ apk: URL) async throws -> APKInfo {
         let info = try await inspect(apk)
         try await installAPK(apk, info: info)
+        return info
     }
     private func installAPK(_ apk: URL, info: APKInfo) async throws {
         guard info.minimumAPI <= 35 else { throw SunstackError("此 APK 要求 Android API \(info.minimumAPI)，当前镜像为 API 35。") }

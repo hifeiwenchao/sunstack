@@ -14,16 +14,20 @@ struct AndroidDeviceWindow: View {
             if let instance = model.instances.first(where: { $0.id == instanceID }) {
                 let state = model.state(for: instance.id)
                 VStack(spacing: 0) {
-                    HStack(spacing: 0) {
-                        if state.isRunning {
-                            AndroidDeviceScreen(model: model, instanceID: instance.id, navigationRequest: nil,
-                                                reportMetrics: showsControls ? { metrics = $0 } : nil)
-                        } else {
-                            unavailable(instance, state: state)
+                    GeometryReader { geometry in
+                        HStack(spacing: 0) {
+                            if state.isRunning {
+                                AndroidDeviceScreen(model: model, instanceID: instance.id, navigationRequest: nil,
+                                                    reportMetrics: showsControls ? { metrics = $0 } : nil)
+                            } else {
+                                unavailable(instance, state: state)
+                            }
+                            Divider()
+                            AndroidDeviceControls(model: model, instanceID: instance.id, showsDetails: showsControls,
+                                                  panelWidth: min(280, max(0, geometry.size.width - 45)), metrics: metrics)
                         }
-                        Divider()
-                        AndroidDeviceControls(model: model, instanceID: instance.id, showsDetails: showsControls, metrics: metrics)
                     }
+                    InstallationFeedback(model: model, instanceID: instance.id)
                     if let error = state.error {
                         Text(error)
                             .foregroundStyle(.red)
@@ -32,6 +36,8 @@ struct AndroidDeviceWindow: View {
                     }
                 }
                 .navigationTitle(instance.name)
+                .onChange(of: state.operation) { _ in metrics = nil }
+                .onChange(of: showsControls) { _ in metrics = nil }
                 .toolbar {
                     ToolbarItemGroup {
                         Button { showsControls.toggle() } label: {
@@ -76,6 +82,7 @@ struct AndroidDeviceScreen: View {
     let instanceID: UUID
     let navigationRequest: AndroidNavigationRequest?
     var reportMetrics: ((AndroidPreviewMetrics) -> Void)? = nil
+    @State private var previewConsumer = UUID()
     @State private var dropTargeted = false
     @State private var transferMessage: String?
 
@@ -84,7 +91,7 @@ struct AndroidDeviceScreen: View {
         AndroidPreview(
             ready: model.environmentReady && state.isRunning && state.operation == nil,
             navigationRequest: navigationRequest,
-            capture: { try await model.previewFrame(for: instanceID) },
+            capture: { try await model.previewFrame(for: instanceID, consumer: previewConsumer) },
             tap: { x, y in try await model.tapPreview(for: instanceID, x: x, y: y) },
             swipe: { fromX, fromY, toX, toY, durationMS in
                 try await model.swipePreview(for: instanceID, fromX: fromX, fromY: fromY,

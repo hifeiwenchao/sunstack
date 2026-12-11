@@ -25,7 +25,7 @@ struct InstanceCatalog: Codable {
     static func load(from defaults: UserDefaults, avdHome: URL) -> Self {
         let saved = defaults.data(forKey: storageKey).flatMap { try? JSONDecoder().decode(Self.self, from: $0) }
         let active: [ManagedInstance]
-        if let saved, saved.active.first?.id == defaultID {
+        if let saved {
             active = saved.active
         } else {
             let primary = ManagedInstance(id: defaultID, name: defaults.string(forKey: "defaultInstanceName") ?? "默认实例",

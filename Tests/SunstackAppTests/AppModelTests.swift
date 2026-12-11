@@ -12,7 +12,7 @@ final class AppModelTests: XCTestCase {
         try await settle { !model.busy }
         model.refresh()
         model.addInstance(named: "刷新期间创建")
-        let id = model.selectedID
+        let id = try XCTUnwrap(model.selectedID)
         try await settle { !model.busy }
         model.start(id)
         XCTAssertTrue(model.canCancelBoot(id))
@@ -48,15 +48,16 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.archived.first?.name, displayName)
         model.restoreInstance(id)
 
-        XCTAssertEqual(model.selectedInstance.id, id)
-        XCTAssertEqual(model.selectedInstance.name, displayName)
-        XCTAssertEqual(model.selectedInstance.avdName, avdName)
+        let selected = try XCTUnwrap(model.selectedInstance)
+        XCTAssertEqual(selected.id, id)
+        XCTAssertEqual(selected.name, displayName)
+        XCTAssertEqual(selected.avdName, avdName)
         XCTAssertTrue(model.archived.isEmpty)
         XCTAssertEqual(try Data(contentsOf: guestData), Data([4, 5, 6]))
         let reopened = AppModel(defaults: fixture.preferences, dataRoot: fixture.dataRoot)
         try await settle { !reopened.busy }
         XCTAssertTrue(reopened.archived.isEmpty)
-        XCTAssertEqual(reopened.selectedInstance.name, displayName)
+        XCTAssertEqual(try XCTUnwrap(reopened.selectedInstance).name, displayName)
     }
 
     @MainActor
@@ -71,7 +72,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(model.environmentReady, model.environmentError ?? "")
 
         model.addInstance(named: "常用 实例")
-        let archived = model.selectedInstance
+        let archived = try XCTUnwrap(model.selectedInstance)
         XCTAssertNotEqual(archived.id, model.instances.first?.id)
         let overrides = InstancePerformance(highResolution: false, lowRefresh: true, compatibleGraphics: false)
         model.setPerformance(overrides, for: archived.id)
@@ -87,7 +88,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: guestData), Data([1, 2, 3]))
 
         model.addInstance(named: "第二 台")
-        let other = model.selectedInstance
+        let other = try XCTUnwrap(model.selectedInstance)
         XCTAssertNotEqual(other.id, archived.id)
         XCTAssertEqual(other.port, archived.port)
         XCTAssertEqual(model.performance(for: other.id),
@@ -115,6 +116,70 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(reopened.instances.first { $0.id == restored.id }?.port, restored.port)
         XCTAssertEqual(reopened.performance(for: restored.id), overrides)
         XCTAssertFalse(reopened.archived.contains { $0.id == restored.id })
+    }
+
+    @MainActor
+    func testDeletingDefaultInstanceKeepsOtherInstanceAndItsData() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let original = try fixture.prepareDefaultInstance()
+        let originalData = Data([1, 2, 3])
+        let originalImage = try fixture.writeGuestData(originalData, for: original)
+        let model = AppModel(defaults: fixture.preferences, dataRoot: fixture.dataRoot)
+        try await settle { !model.busy }
+        model.addInstance(named: "保留实例")
+        let other = try XCTUnwrap(model.selectedInstance)
+        XCTAssertNotEqual(other.id, original.id)
+        let otherData = Data([4, 5, 6])
+        let otherImage = try fixture.writeGuestData(otherData, for: other)
+        model.selectInstance(original.id)
+
+        XCTAssertTrue(model.canRemoveInstance(original.id))
+        model.removeInstance(original.id, deleteData: true)
+        try await settle { model.state(for: original.id).operation == nil }
+        XCTAssertEqual(model.instances.map(\.id), [other.id])
+        XCTAssertEqual(model.selectedID, other.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: originalImage.deletingLastPathComponent().path))
+        XCTAssertEqual(try Data(contentsOf: otherImage), otherData)
+
+        let reopened = AppModel(defaults: fixture.preferences, dataRoot: fixture.dataRoot)
+        try await settle { !reopened.busy }
+        XCTAssertEqual(reopened.instances.map(\.id), [other.id])
+        XCTAssertEqual(reopened.selectedID, other.id)
+        XCTAssertTrue(reopened.archived.isEmpty)
+    }
+
+    @MainActor
+    func testDeletingLastInstanceLeavesEmptyCatalogOnRelaunchAndAllowsCreatingInstance() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let original = try fixture.prepareDefaultInstance()
+        let model = AppModel(defaults: fixture.preferences, dataRoot: fixture.dataRoot)
+        try await settle { !model.busy }
+
+        XCTAssertTrue(model.canRemoveInstance(original.id))
+        model.removeInstance(original.id, deleteData: true)
+        try await settle { model.state(for: original.id).operation == nil }
+        XCTAssertTrue(model.instances.isEmpty)
+        XCTAssertNil(model.selectedID)
+        XCTAssertNil(model.selectedInstance)
+
+        let reopened = AppModel(defaults: fixture.preferences, dataRoot: fixture.dataRoot)
+        try await settle { !reopened.busy }
+        XCTAssertTrue(reopened.instances.isEmpty)
+        XCTAssertNil(reopened.selectedID)
+        XCTAssertNil(reopened.selectedInstance)
+
+        reopened.addInstance(named: "新建实例")
+        let added = try XCTUnwrap(reopened.selectedInstance)
+        XCTAssertEqual(reopened.instances.map(\.id), [added.id])
+        XCTAssertEqual(added.name, "新建实例")
+        XCTAssertNotEqual(added.id, original.id)
+
+        let reopenedAfterAdding = AppModel(defaults: fixture.preferences, dataRoot: fixture.dataRoot)
+        try await settle { !reopenedAfterAdding.busy }
+        XCTAssertEqual(reopenedAfterAdding.instances.map(\.id), [added.id])
+        XCTAssertEqual(reopenedAfterAdding.selectedID, added.id)
     }
 
     @MainActor
@@ -164,6 +229,29 @@ final class AppModelTests: XCTestCase {
         func cleanup() {
             preferences.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: root)
+        }
+
+        func prepareDefaultInstance() throws -> ManagedInstance {
+            let catalog = InstanceCatalog.load(from: preferences, avdHome: dataRoot.appendingPathComponent("avd"))
+            var instance = try XCTUnwrap(catalog.active.first)
+            if !AndroidRuntime.arePortsAvailable(instance.port) {
+                instance.port = try XCTUnwrap(catalog.availablePort())
+                try InstanceCatalog(active: [instance], archived: []).save(to: preferences)
+            }
+            return instance
+        }
+
+        func writeGuestData(_ data: Data, for instance: ManagedInstance) throws -> URL {
+            let home = dataRoot.appendingPathComponent("avd")
+            let device = home.appendingPathComponent("\(instance.avdName).avd")
+            try FileManager.default.createDirectory(at: device, withIntermediateDirectories: true)
+            let config = device.appendingPathComponent("config.ini")
+            try "AvdId=\(instance.avdName)\n".write(to: config, atomically: true, encoding: .utf8)
+            let metadata = home.appendingPathComponent("\(instance.avdName).ini")
+            try "path=\(device.path)\n".write(to: metadata, atomically: true, encoding: .utf8)
+            let image = device.appendingPathComponent("userdata-qemu.img")
+            try data.write(to: image)
+            return image
         }
 
         private func writeTool(_ contents: String, to destination: URL) throws {

@@ -1,39 +1,14 @@
 import Foundation
-import Darwin
 
 enum EmulatorClipboard {
     static func token(for avd: String, directory: URL, serialPort: Int, grpcPort: Int) throws -> String {
-        let manager = FileManager.default
-        let discovery = manager.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/TemporaryItems/avd/running", isDirectory: true)
-        let files = (try? manager.contentsOfDirectory(at: discovery, includingPropertiesForKeys: nil)) ?? []
-        let expectedPath = directory.resolvingSymlinksInPath().path
-        let tokens = files.compactMap { file -> String? in
-            let name = file.deletingPathExtension().lastPathComponent
-            guard file.pathExtension == "ini", name.hasPrefix("pid_"),
-                  let pid = pid_t(name.dropFirst(4)), pid > 0, kill(pid, 0) == 0,
-                  let attributes = try? manager.attributesOfItem(atPath: file.path),
-                  attributes[.type] as? FileAttributeType == .typeRegular,
-                  (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-                  let size = (attributes[.size] as? NSNumber)?.intValue, size <= 65_536,
-                  let contents = try? String(contentsOf: file, encoding: .utf8) else { return nil }
-            var values: [String: String] = [:]
-            for line in contents.split(whereSeparator: \.isNewline) {
-                let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                guard parts.count == 2 else { continue }
-                guard values.updateValue(String(parts[1]), forKey: String(parts[0])) == nil else { return nil }
-            }
-            guard values["avd.id"] == avd, values["port.serial"] == String(serialPort),
-                  values["port.adb"] == String(serialPort + 1), values["grpc.port"] == String(grpcPort),
-                  let path = values["avd.dir"], URL(fileURLWithPath: path).resolvingSymlinksInPath().path == expectedPath,
-                  let token = values["grpc.token"], !token.isEmpty,
-                  token.range(of: #"\A[A-Za-z0-9._~+/-]+=*\z"#, options: .regularExpression) != nil else { return nil }
-            return token
-        }
-        guard tokens.count == 1 else {
+        guard let emulator = RunningEmulator.find(avd: avd, directory: directory, serialPort: serialPort),
+              emulator.values["grpc.port"] == String(grpcPort),
+              let token = emulator.values["grpc.token"], !token.isEmpty,
+              token.range(of: #"\A[A-Za-z0-9._~+/-]+=*\z"#, options: .regularExpression) != nil else {
             throw SunstackError("无法连接此实例的剪贴板。请重启安卓实例后重试。")
         }
-        return tokens[0]
+        return token
     }
 
     static func set(_ text: String, port: Int, token: String) async throws {

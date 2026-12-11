@@ -6,10 +6,13 @@ import SunstackCore
 struct InstanceState {
     var runtimeStatus: InstanceStatus = .stopped
     var isRunning: Bool { runtimeStatus == .ready }
+    var installation: APKInstallationResult?
     var notice: String?
     var operation: String?
     var error: String?
     var logs: [String] = []
+    var appliedPerformance: InstancePerformance?
+    fileprivate var showsEmulatorWindow: Bool?
     fileprivate var revision = 0
 }
 
@@ -18,7 +21,7 @@ struct InstanceState {
     @Published private var catalog: InstanceCatalog
     var instances: [ManagedInstance] { catalog.active }
     var archived: [ManagedInstance] { catalog.archived }
-    @Published private(set) var selectedID: UUID
+    @Published private(set) var selectedID: UUID?
     @Published private(set) var environmentReady = false
     @Published private(set) var busy = false
     @Published private(set) var status = "检查运行环境"
@@ -28,9 +31,13 @@ struct InstanceState {
     @Published private(set) var setupProgress: Double?
     @Published private(set) var installingEnvironment = false
     @Published private(set) var cancellingEnvironment = false
+    @Published private(set) var backupProgress: String?
+    @Published private(set) var backupResult: String?
+    private var exportingBackupID: UUID?
     @Published private var states: [UUID: InstanceState] = [:]
 
     private let defaults: UserDefaults
+    let devicePairs: DevicePairStore
     let dataRoot: URL
     private var runtimes: [UUID: AndroidRuntime] = [:]
     private let previewFrames = PreviewFrameCache()
@@ -45,8 +52,8 @@ struct InstanceState {
 
     private var managedSDK: URL { dataRoot.appendingPathComponent("sdk", isDirectory: true) }
 
-    var selectedInstance: ManagedInstance {
-        instances.first { $0.id == selectedID } ?? instances[0]
+    var selectedInstance: ManagedInstance? {
+        instances.first { $0.id == selectedID }
     }
 
     var canChooseSDK: Bool {
@@ -61,17 +68,19 @@ struct InstanceState {
     }
 
     var canChooseAPK: Bool {
-        !busy && environmentReady && state(for: selectedID).isRunning && state(for: selectedID).operation == nil
+        guard let selectedID else { return false }
+        return !busy && environmentReady && state(for: selectedID).isRunning && state(for: selectedID).operation == nil
     }
 
     init(defaults: UserDefaults = .standard, dataRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Sunstack")) {
         self.defaults = defaults
+        devicePairs = DevicePairStore(defaults: defaults)
         self.dataRoot = dataRoot
         let managedSDK = dataRoot.appendingPathComponent("sdk", isDirectory: true)
         let catalog = InstanceCatalog.load(from: defaults, avdHome: dataRoot.appendingPathComponent("avd"))
         self.catalog = catalog
         let lastID = defaults.string(forKey: "selectedInstance").flatMap(UUID.init(uuidString:))
-        selectedID = catalog.active.first { $0.id == lastID }?.id ?? catalog.active[0].id
+        selectedID = catalog.active.first { $0.id == lastID }?.id ?? catalog.active.first?.id
         if let savedPath = defaults.string(forKey: "sdkPath") {
             sdkPath = savedPath
         } else if (try? SDKLayout(root: managedSDK).validate(for: HostArchitecture.current)) != nil {
@@ -124,10 +133,87 @@ struct InstanceState {
         if !busy && environmentReady { error = nil }
     }
 
+    func canExportInstanceBackup(_ id: UUID) -> Bool {
+        guard !busy, backupProgress == nil,
+              let instance = (instances + archived).first(where: { $0.id == id }),
+              state(for: id).runtimeStatus == .stopped, state(for: id).operation == nil else { return false }
+        let disk = dataRoot.appendingPathComponent("avd/\(instance.avdName).avd/userdata-qemu.img")
+        return FileManager.default.fileExists(atPath: disk.path)
+    }
+
+    func dismissBackupResult() { backupResult = nil }
+
+    func exportInstanceBackup(_ id: UUID, to destination: URL) {
+        guard canExportInstanceBackup(id), let instance = (instances + archived).first(where: { $0.id == id }) else { return }
+        let tuning = instance.tuning ?? performance(for: id)
+        let metadata = InstanceBackup.Metadata(name: instance.name, host: host, highResolution: tuning.highResolution,
+                                               lowRefresh: tuning.lowRefresh, compatibleGraphics: tuning.compatibleGraphics)
+        let source = dataRoot.appendingPathComponent("avd/\(instance.avdName).avd", isDirectory: true)
+        exportingBackupID = id
+        backupResult = nil
+        backupProgress = "正在导出实例备份…"
+        Task {
+            defer {
+                exportingBackupID = nil
+                backupProgress = nil
+            }
+            do {
+                try await Task.detached(priority: .utility) {
+                    try InstanceBackup.export(from: source, metadata: metadata, to: destination)
+                }.value
+                backupResult = "已导出「\(instance.name)」的备份。"
+            } catch {
+                backupResult = "导出失败。\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func restoreInstanceBackup(from backup: URL) {
+        guard !busy, backupProgress == nil else { return }
+        guard catalog.availablePort() != nil else {
+            backupResult = "没有可用的实例端口。"
+            return
+        }
+        let id = UUID()
+        let avdName = "sunstack_\(id.uuidString.lowercased())"
+        let home = dataRoot.appendingPathComponent("avd", isDirectory: true)
+        let sdk = SDKLayout(root: URL(fileURLWithPath: sdkPath))
+        backupResult = nil
+        backupProgress = "正在校验并导入实例备份…"
+        Task {
+            defer { backupProgress = nil }
+            do {
+                let metadata = try await Task.detached(priority: .utility) {
+                    try InstanceBackup.restore(from: backup, in: home, avdName: avdName, sdk: sdk)
+                }.value
+                do {
+                    guard let port = catalog.availablePort() else { throw SunstackError("没有可用的实例端口。") }
+                    let known = Set((instances + archived).map(\.name))
+                    var name = metadata.name
+                    var suffix = 2
+                    while known.contains(name) {
+                        name = "\(metadata.name)（\(suffix)）"
+                        suffix += 1
+                    }
+                    let tuning = InstancePerformance(highResolution: metadata.highResolution, lowRefresh: metadata.lowRefresh,
+                                                     compatibleGraphics: metadata.compatibleGraphics)
+                    try registerInstance(ManagedInstance(id: id, name: name, avdName: avdName, port: port, tuning: tuning))
+                    backupResult = "已导入新实例「\(name)」。"
+                } catch {
+                    try? FileManager.default.removeItem(at: home.appendingPathComponent(avdName + ".ini"))
+                    try? FileManager.default.removeItem(at: home.appendingPathComponent(avdName + ".avd"))
+                    throw error
+                }
+            } catch {
+                backupResult = "导入失败。\(error.localizedDescription)"
+            }
+        }
+    }
+
     func renameInstance(_ id: UUID, to name: String) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, let index = instances.firstIndex(where: { $0.id == id }),
-              !busy, state(for: id).operation == nil else { return }
+              !busy, exportingBackupID != id, state(for: id).operation == nil else { return }
         do {
             var updated = instances
             updated[index].name = name
@@ -144,7 +230,7 @@ struct InstanceState {
     }
 
     func canRemoveInstance(_ id: UUID) -> Bool {
-        instances.first?.id != id && environmentReady && !busy
+        instances.contains { $0.id == id } && environmentReady && !busy && exportingBackupID != id
             && state(for: id).runtimeStatus == .stopped && state(for: id).operation == nil
     }
 
@@ -160,8 +246,9 @@ struct InstanceState {
             self.runtimes.removeValue(forKey: id)
             self.states.removeValue(forKey: id)
             self.installQueues.removeValue(forKey: id)
-            if self.selectedID == id, let first = self.instances.first {
-                self.selectInstance(first.id)
+            if self.selectedID == id {
+                self.selectedID = self.instances.first?.id
+                self.defaults.set(self.selectedID?.uuidString, forKey: "selectedInstance")
             }
         }
     }
@@ -173,6 +260,7 @@ struct InstanceState {
     }
 
     func restoreInstance(_ id: UUID) {
+        guard exportingBackupID != id else { return }
         guard let entry = archived.first(where: { $0.id == id }), !instances.contains(where: { $0.id == id }) else { return }
         var restored = entry
         guard let port = catalog.availablePort(restoring: entry.port) else {
@@ -340,8 +428,8 @@ struct InstanceState {
     }
 
     func chooseAPK() {
-        guard canChooseAPK else { return }
-        let id = selectedID
+        guard canChooseAPK, let selectedInstance else { return }
+        let id = selectedInstance.id
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "apk") ?? .data]
         panel.allowsMultipleSelection = true
@@ -350,7 +438,18 @@ struct InstanceState {
         if panel.runModal() == .OK { enqueueInstalls(panel.urls, for: id) }
     }
 
+    func dismissInstallation(for id: UUID) {
+        states[id]?.installation = nil
+    }
+
+    func openInstalledApp(_ packageID: String, for id: UUID) {
+        guard state(for: id).isRunning,
+              let app = states[id]?.installation?.apps.last(where: { $0.packageID == packageID && $0.component != nil }) else { return }
+        perform(id, "正在打开应用") { runtime in try await runtime.launch(app) }
+    }
+
     func openAPK(_ url: URL) {
+        guard let selectedID else { return }
         enqueueInstalls([url], for: selectedID)
     }
 
@@ -374,25 +473,24 @@ struct InstanceState {
         }
         installQueues.removeValue(forKey: id)
         perform(id, "正在安装 APK") { runtime in
-            var installed = 0
+            var installed: [APKInfo] = []
             var failures: [String] = []
             for (index, url) in urls.enumerated() {
                 if urls.count > 1 {
                     self.states[id]?.operation = "正在安装 APK（\(index + 1)/\(urls.count)）"
                 }
                 do {
-                    try await runtime.installAPK(url)
-                    installed += 1
+                    installed.append(try await runtime.installAPK(url))
                 } catch {
                     let reason = urls.count > 1 ? "\(url.lastPathComponent)：\(error.localizedDescription)" : error.localizedDescription
                     failures.append(reason)
                     self.log(reason, for: id)
                 }
             }
-            if installed > 0 {
-                let message = urls.count == 1 ? "APK 安装成功。" : "已成功安装 \(installed) 个 APK。"
-                self.states[id]?.notice = message + " 在安卓主页向上拖动可查看所有应用。"
-                self.log(message, for: id)
+            if !installed.isEmpty {
+                let result = APKInstallationResult(apps: installed)
+                self.states[id]?.installation = result
+                self.log(result.summary, for: id)
             }
             if !failures.isEmpty {
                 self.states[id]?.error = failures.joined(separator: "\n")
@@ -401,17 +499,52 @@ struct InstanceState {
         }
     }
 
-    func start(_ id: UUID) {
+    func canStartPair(_ pair: DevicePair) -> Bool {
+        pairLaunchPlan(pair) != nil
+    }
+
+    func startPair(_ pair: DevicePair) -> Bool {
+        guard let stopped = pairLaunchPlan(pair) else { return false }
+        for id in stopped { start(id, showsEmulatorWindow: false) }
+        return true
+    }
+
+    private func pairLaunchPlan(_ pair: DevicePair) -> [UUID]? {
+        guard environmentReady, !busy else { return nil }
+        let booting = Set(pair.instanceIDs.filter(canCancelBoot))
+        return pair.instancesToStart(states: states, bootingIDs: booting)
+    }
+
+    func start(_ id: UUID, showsEmulatorWindow: Bool? = nil) {
         guard state(for: id).runtimeStatus == .stopped else { return }
         bootTasks[id] = perform(id, "正在启动安卓") { runtime in
-            self.states[id]?.runtimeStatus = .booting
-            try await runtime.start(showsEmulatorWindow: self.defaults.bool(forKey: "useOriginalEmulatorWindow"),
-                                    compactDisplay: !self.performance(for: id).highResolution,
-                                    useHostGPU: self.host == .appleSilicon && !self.performance(for: id).compatibleGraphics)
-            self.states[id]?.runtimeStatus = .ready
-            self.log("安卓已就绪。", for: id)
-            self.bootTasks.removeValue(forKey: id)
+            try await self.launch(runtime, for: id, using: self.performance(for: id), showsEmulatorWindow: showsEmulatorWindow)
         }
+    }
+
+    func applyPerformance(_ id: UUID) {
+        guard state(for: id).isRunning else { return }
+        let requested = performance(for: id)
+        let showsEmulatorWindow = state(for: id).showsEmulatorWindow
+        perform(id, "正在重启并应用性能设置") { runtime in
+            try await runtime.stop()
+            self.states[id]?.appliedPerformance = nil
+            self.states[id]?.showsEmulatorWindow = nil
+            try await self.launch(runtime, for: id, using: requested, showsEmulatorWindow: showsEmulatorWindow)
+        }
+    }
+
+    private func launch(_ runtime: AndroidRuntime, for id: UUID, using requested: InstancePerformance,
+                        showsEmulatorWindow: Bool?) async throws {
+        let showsWindow = showsEmulatorWindow ?? defaults.bool(forKey: "useOriginalEmulatorWindow")
+        states[id]?.runtimeStatus = .booting
+        try await runtime.start(showsEmulatorWindow: showsWindow,
+                                compactDisplay: !requested.highResolution,
+                                useHostGPU: host == .appleSilicon && !requested.compatibleGraphics)
+        states[id]?.appliedPerformance = requested
+        states[id]?.showsEmulatorWindow = showsWindow
+        states[id]?.runtimeStatus = .ready
+        log("安卓已就绪。", for: id)
     }
 
     func canCancelBoot(_ id: UUID) -> Bool {
@@ -429,6 +562,8 @@ struct InstanceState {
         perform(id, "正在停止安卓", requiresReadySDK: false) { runtime in
             try await runtime.stop()
             self.states[id]?.runtimeStatus = .stopped
+            self.states[id]?.appliedPerformance = nil
+            self.states[id]?.showsEmulatorWindow = nil
             self.log("安卓实例已停止。", for: id)
         }
     }
@@ -445,19 +580,25 @@ struct InstanceState {
         pasteboard.setString(state(for: id).logs.joined(separator: "\n"), forType: .string)
     }
 
-    func emulatorLog(_ id: UUID) -> URL {
-        (runtimes[id] ?? runtime(for: instances.first(where: { $0.id == id }) ?? selectedInstance)).emulatorLog
+    private func emulatorLog(_ id: UUID) -> URL? {
+        guard let instance = instances.first(where: { $0.id == id }) else { return nil }
+        return (runtimes[id] ?? runtime(for: instance)).emulatorLog
+    }
+
+    func hasEmulatorLog(_ id: UUID) -> Bool {
+        emulatorLog(id).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
     }
 
     func openEmulatorLog(_ id: UUID) {
-        if !NSWorkspace.shared.open(emulatorLog(id)) {
+        guard let url = emulatorLog(id) else { return }
+        if !NSWorkspace.shared.open(url) {
             states[id]?.error = "无法打开此实例的运行日志。"
         }
     }
 
-    func previewFrame(for id: UUID) async throws -> CGImage {
+    func previewFrame(for id: UUID, consumer: UUID) async throws -> CGImage {
         let runtime = try previewRuntime(for: id)
-        return try await previewFrames.frame(for: id) { try await runtime.previewImage() }
+        return try await previewFrames.frame(for: id, consumer: consumer) { try await runtime.previewImage() }
     }
 
     func tapPreview(for id: UUID, x: Int, y: Int) async throws {
@@ -492,9 +633,10 @@ struct InstanceState {
     @discardableResult
     private func perform(_ id: UUID, _ title: String, requiresReadySDK: Bool = true,
                          operation: @escaping (AndroidRuntime) async throws -> Void) -> Task<Void, Never>? {
-        guard !busy, environmentReady || !requiresReadySDK, let runtime = runtimes[id],
+        guard !busy, exportingBackupID != id, environmentReady || !requiresReadySDK, let runtime = runtimes[id],
               state(for: id).operation == nil else { return nil }
         previewFrames.invalidate(id, cancellingCapture: true)
+        states[id]?.installation = nil
         states[id]?.notice = nil
         states[id]?.revision += 1
         states[id]?.error = nil
@@ -534,6 +676,10 @@ struct InstanceState {
                 guard generation == runtimeRevision, let state = states[id],
                       state.revision == revision, state.runtimeStatus != status else { continue }
                 states[id]?.runtimeStatus = status
+                if status == .stopped {
+                    states[id]?.appliedPerformance = nil
+                    states[id]?.showsEmulatorWindow = nil
+                }
             }
         }
     }

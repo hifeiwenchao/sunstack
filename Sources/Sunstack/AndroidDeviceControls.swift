@@ -6,6 +6,7 @@ struct AndroidDeviceControls: View {
     @ObservedObject var model: AppModel
     let instanceID: UUID
     let showsDetails: Bool
+    let panelWidth: CGFloat
     let metrics: AndroidPreviewMetrics?
     @State private var files: [String] = []
     @State private var showsFiles = false
@@ -18,32 +19,21 @@ struct AndroidDeviceControls: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            ScrollView {
-                VStack(spacing: 6) {
-                    key(.back, "返回", "arrow.uturn.backward")
-                    key(.home, "主页", "house")
-                    key(.recents, "最近应用", "square.on.square")
-                    Divider()
-                    key(.volumeDown, "降低音量", "speaker.minus")
-                    key(.volumeUp, "提高音量", "speaker.plus")
-                    action("旋转屏幕", "rotate.right") { run { try await $0.rotate(); return nil } }
-                    action("保存截图…", "camera") { saveScreenshot() }
-                }
-                .padding(.vertical, 8)
-            }
-            .frame(width: 44)
-            .accessibilityLabel("设备操作")
-            if showsDetails {
+        ScrollView {
+            VStack(spacing: 6) {
+                key(.back, "返回", "arrow.uturn.backward")
+                key(.home, "主页", "house")
+                key(.recents, "最近应用", "square.on.square")
                 Divider()
-                ScrollView {
-                    details
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(width: 172)
+                key(.volumeDown, "降低音量", "speaker.minus")
+                key(.volumeUp, "提高音量", "speaker.plus")
+                action("旋转屏幕", "rotate.right") { run { try await $0.rotate(); return nil } }
+                action("保存截图…", "camera") { saveScreenshot() }
             }
+            .padding(.vertical, 8)
         }
+        .frame(width: 44)
+        .accessibilityLabel("设备操作")
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if operation != nil { ProgressView().controlSize(.small) }
         }
@@ -53,6 +43,19 @@ struct AndroidDeviceControls: View {
             Text(message ?? "")
         }
         .background(.regularMaterial)
+        .overlay(alignment: .trailing) {
+            if showsDetails {
+                ScrollView {
+                    details
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(width: panelWidth)
+                .background(.regularMaterial)
+                .overlay(alignment: .leading) { Divider() }
+                .offset(x: -44)
+            }
+        }
         .font(.callout)
         .popover(isPresented: $showsFiles) {
             VStack(alignment: .leading, spacing: 8) {
@@ -95,30 +98,7 @@ struct AndroidDeviceControls: View {
                 Button("导出文件…") { loadFiles() }.disabled(!canOperate)
             }
             Divider()
-            VStack(alignment: .leading, spacing: 7) {
-                Text("性能").font(.headline)
-                Toggle("高分辨率", isOn: preference(\.highResolution))
-                Toggle("低刷新率", isOn: preference(\.lowRefresh))
-                Toggle("兼容图形", isOn: preference(\.compatibleGraphics))
-                if let metrics, model.state(for: instanceID).isRunning {
-                    Text("\(metrics.width) × \(metrics.height) 像素")
-                    Text("抓帧 \(metrics.capturesPerSecond, specifier: "%.1f") 次/秒")
-                    Text("抓帧耗时 \(metrics.captureMilliseconds, specifier: "%.0f") ms")
-                }
-                Text("分辨率和图形设置在下次启动时应用。")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private func preference(_ keyPath: WritableKeyPath<InstancePerformance, Bool>) -> Binding<Bool> {
-        Binding {
-            model.performance(for: instanceID)[keyPath: keyPath]
-        } set: { selected in
-            var updated = model.performance(for: instanceID)
-            updated[keyPath: keyPath] = selected
-            model.setPerformance(updated, for: instanceID)
+            DevicePerformancePanel(model: model, instanceID: instanceID, metrics: metrics, hasLocalOperation: operation != nil)
         }
     }
 
