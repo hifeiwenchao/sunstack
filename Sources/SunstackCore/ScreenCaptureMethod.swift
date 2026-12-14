@@ -2,6 +2,24 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
+// The immutable capture bytes and CGImage may be shared by multiple windows.
+package final class PreviewFrame: @unchecked Sendable {
+    package let image: CGImage
+    private let bytes: NSData
+    private let isRaw: Bool
+
+    fileprivate init(image: CGImage, bytes: NSData, isRaw: Bool) {
+        self.image = image
+        self.bytes = bytes
+        self.isRaw = isRaw
+    }
+
+    /// The capture payload includes geometry, color space and every pixel.
+    package func matches(_ previous: PreviewFrame) -> Bool {
+        self === previous || (isRaw == previous.isRaw && bytes.isEqual(previous.bytes))
+    }
+}
+
 /// Capture methods in preferred order for a newly started device.
 enum ScreenCaptureMethod: CaseIterable {
     case rawShell, rawExec, png
@@ -14,15 +32,18 @@ enum ScreenCaptureMethod: CaseIterable {
         }
     }
 
-    func decode(_ data: Data) throws -> CGImage {
+    func decodeFrame(_ data: Data) throws -> PreviewFrame {
         switch self {
         case .rawShell, .rawExec:
-            if let image = Self.decodeRawFrame(data) { return image }
+            if let frame = Self.decodeRawFrame(data) { return frame }
         case .png:
             try Self.validatePNG(data)
             let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-            if let source = CGImageSourceCreateWithData(data as CFData, nil),
-               let image = CGImageSourceCreateImageAtIndex(source, 0, options) { return image }
+            let bytes = data as NSData
+            if let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+               let image = CGImageSourceCreateImageAtIndex(source, 0, options) {
+                return PreviewFrame(image: image, bytes: bytes, isRaw: false)
+            }
         }
         throw SunstackError("无法读取安卓画面。")
     }
@@ -33,7 +54,7 @@ enum ScreenCaptureMethod: CaseIterable {
         }
     }
 
-    private static func decodeRawFrame(_ data: Data) -> CGImage? {
+    private static func decodeRawFrame(_ data: Data) -> PreviewFrame? {
         // Android 15 screencap sends four little-endian UInt32s followed by tightly packed RGBA rows.
         let headerSize = 16
         guard data.count >= headerSize else { return nil }
@@ -47,11 +68,21 @@ enum ScreenCaptureMethod: CaseIterable {
         let bytesPerRow = Int(width) * 4
         guard data.count == headerSize + bytesPerRow * Int(height) else { return nil }
         let colorSpaceName = colorSpaceID == 2 ? CGColorSpace.displayP3 : CGColorSpace.sRGB
-        guard let colorSpace = CGColorSpace(name: colorSpaceName),
-              let provider = CGDataProvider(data: data.dropFirst(headerSize) as CFData) else { return nil }
-        return CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8, bitsPerPixel: 32,
-                       bytesPerRow: bytesPerRow, space: colorSpace,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        guard let colorSpace = CGColorSpace(name: colorSpaceName) else { return nil }
+        let bytes = data as NSData
+        // The image and comparison share storage. The provider owns a retain so the image can outlive its frame.
+        let owner = Unmanaged.passRetained(bytes)
+        guard let provider = CGDataProvider(dataInfo: owner.toOpaque(), data: bytes.bytes.advanced(by: headerSize),
+                                            size: bytes.length - headerSize, releaseData: { info, _, _ in
+            if let info { Unmanaged<NSData>.fromOpaque(info).release() }
+        }) else {
+            owner.release()
+            return nil
+        }
+        guard let image = CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: bytesPerRow, space: colorSpace,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
+        return PreviewFrame(image: image, bytes: bytes, isRaw: true)
     }
 }

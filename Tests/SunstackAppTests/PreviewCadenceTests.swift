@@ -32,6 +32,17 @@ final class PreviewCadenceTests: XCTestCase {
                        .milliseconds(15))
     }
 
+    func testStaticForegroundProgressivelyBacksOffAndRecoversOnChanges() {
+        let delays = [3, 6, 12, 20].map {
+            PreviewCadence.delay(mode: .key, unchangedFrames: $0, recentlyInteracted: false, work: .milliseconds(55))
+        }
+        XCTAssertEqual(delays, [.milliseconds(750), .seconds(1), .milliseconds(1500), .milliseconds(1500)])
+        XCTAssertEqual(PreviewCadence.delay(mode: .key, unchangedFrames: 0, recentlyInteracted: false, work: .milliseconds(55)),
+                       .milliseconds(50))
+        XCTAssertEqual(PreviewCadence.delay(mode: .key, unchangedFrames: 20, recentlyInteracted: true, work: .milliseconds(55)),
+                       .milliseconds(50))
+    }
+
     private func simulate(mode: PreviewCadence.Mode, changes: Bool) -> Int {
         let frameWork = Duration.milliseconds(55)
         var elapsed = Duration.zero

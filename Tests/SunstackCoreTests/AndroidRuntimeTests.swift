@@ -95,7 +95,7 @@ final class AndroidRuntimeTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("platform-tools/unexpected").path))
     }
 
-    func testRuntimeUsesWindowPreferenceOnEachStart() async throws {
+    func testRuntimeUsesWindowAndMemoryPreferencesOnEachStart() async throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         _ = try makeBootFixture(in: directory)
@@ -107,9 +107,12 @@ final class AndroidRuntimeTests: XCTestCase {
         let runtime = AndroidRuntime(sdk: directory, host: .current, root: directory,
                                      avdName: "sunstack_fixture", port: 5678, displayName: "安卓 实例",
                                      bootTimeout: .seconds(4))
-        for (windowOverride, expectedFlag) in [(nil, false), (false, true), (true, false)] as [(Bool?, Bool)] {
+        let preferences: [(Bool?, Bool, InstanceMemory, Int)] = [
+            (nil, false, .fourGiB, 4096), (false, true, .threeGiB, 3072), (true, false, .fourGiB, 4096)
+        ]
+        for (windowOverride, expectedFlag, memory, expectedMiB) in preferences {
             do {
-                try await runtime.start(showsEmulatorWindow: windowOverride)
+                try await runtime.start(showsEmulatorWindow: windowOverride, memory: memory)
                 XCTFail("The emulator fixture must exit with its test status")
             } catch {
                 XCTAssertTrue(error.localizedDescription.contains("23"))
@@ -119,6 +122,8 @@ final class AndroidRuntimeTests: XCTestCase {
             let standard = ["-avd", "sunstack_fixture", "-port", "5678", "-no-snapshot", "-no-boot-anim",
                             "-grpc", "15678", "-grpc-use-token"]
             XCTAssertEqual(arguments, expectedFlag ? standard + ["-no-window"] : standard)
+            let config = try String(contentsOf: directory.appendingPathComponent("avd/sunstack_fixture.avd/config.ini"), encoding: .utf8)
+            XCTAssertTrue(config.split(separator: "\n").contains("hw.ramSize=\(expectedMiB)"))
         }
     }
 

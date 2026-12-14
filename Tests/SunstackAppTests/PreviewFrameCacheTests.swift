@@ -5,7 +5,7 @@ import XCTest
 final class PreviewFrameCacheTests: XCTestCase {
     @MainActor
     func testFrameCanBeSharedWhileDisplayedAndReleasedWhenViewsClose() async throws {
-        let cache = PreviewFrameCache()
+        let cache = PreviewFrameCache<CGImage>()
         let id = UUID()
         var captures = 0
         func capture() throws -> CGImage {
@@ -31,7 +31,7 @@ final class PreviewFrameCacheTests: XCTestCase {
     }
     @MainActor
     func testSameWindowRequestsFreshFrameEvenInsideSharingInterval() async throws {
-        let cache = PreviewFrameCache()
+        let cache = PreviewFrameCache<CGImage>()
         let device = UUID()
         let window = UUID()
         let context = try XCTUnwrap(CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8,

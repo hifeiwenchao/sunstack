@@ -15,6 +15,7 @@ enum SunstackIcon {
 }
 
 struct SunstackApp: App {
+    @Environment(\.scenePhase) private var phase
     @StateObject private var model = AppModel()
     @StateObject private var deviceWindows = DeviceWindowLayout()
     var body: some Scene {
@@ -23,6 +24,9 @@ struct SunstackApp: App {
                 .environmentObject(deviceWindows)
                 .frame(minWidth: 720, minHeight: 540)
                 .onOpenURL { model.openAPK($0) }
+        }
+        .onChange(of: phase) { phase in
+            if phase == .active { Task { await model.applicationBecameActive() } }
         }
         .defaultSize(width: 900, height: 680)
         .windowStyle(.hiddenTitleBar)

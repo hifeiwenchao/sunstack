@@ -4,6 +4,15 @@ import SunstackCore
 @testable import Sunstack
 
 final class AppModelTests: XCTestCase {
+    func testInstanceMemoryDecodesLegacySettingsAndPersistsSelection() throws {
+        let legacy = Data(#"{"highResolution":true,"lowRefresh":false,"compatibleGraphics":true}"#.utf8)
+        var performance = try JSONDecoder().decode(InstancePerformance.self, from: legacy)
+        XCTAssertEqual(performance.memory, .fourGiB)
+        XCTAssertTrue(performance.highResolution)
+        performance.memory = .threeGiB
+        XCTAssertEqual(try JSONDecoder().decode(InstancePerformance.self, from: JSONEncoder().encode(performance)), performance)
+    }
+
     @MainActor
     func testInstanceAddedDuringRepeatedSDKRefreshCanStart() async throws {
         let fixture = try Fixture()

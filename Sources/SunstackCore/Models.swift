@@ -61,12 +61,20 @@ public struct APKInfo: Sendable {
     }
 }
 
+public enum InstanceMemory: Int, CaseIterable, Codable, Sendable {
+    case threeGiB = 3
+    case fourGiB = 4
+
+    var mebibytes: Int { rawValue * 1024 }
+}
+
 public enum AVDConfiguration {
     public static func owns(_ response: String, expected: String) -> Bool {
         response.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespaces) == expected
     }
     public static func render(image: String, architecture: HostArchitecture, avdName: String? = nil,
-                              displayName: String? = nil, compactDisplay: Bool = false) throws -> String {
+                              displayName: String? = nil, compactDisplay: Bool = false,
+                              memory: InstanceMemory = .fourGiB) throws -> String {
         guard !image.contains("\n"), !image.contains("\r") else { throw SunstackError("SDK 路径不能包含换行符。") }
         let label = displayName?.components(separatedBy: .newlines).filter { !$0.isEmpty }.joined(separator: " ")
             .trimmingCharacters(in: .whitespaces)
@@ -77,7 +85,7 @@ public enum AVDConfiguration {
         abi.type=\(architecture.abi)
         hw.cpu.arch=\(architecture.cpu)
         hw.cpu.ncore=4
-        hw.ramSize=4096
+        hw.ramSize=\(memory.mebibytes)
         hw.lcd.width=\(compactDisplay ? 720 : 1080)
         hw.lcd.height=\(compactDisplay ? 1280 : 1920)
         hw.lcd.density=\(compactDisplay ? 280 : 420)

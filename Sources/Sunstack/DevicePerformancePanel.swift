@@ -26,6 +26,7 @@ struct DevicePerformancePanel: View {
     private var settingsPending: Bool {
         guard let applied = instance.appliedPerformance else { return true }
         return applied.highResolution != requested.highResolution
+            || applied.memory != requested.memory
             || (model.host == .appleSilicon && applied.compatibleGraphics != requested.compatibleGraphics)
     }
 
@@ -55,11 +56,17 @@ struct DevicePerformancePanel: View {
             if instance.isRunning {
                 valueRow("当前", value: appliedSettings)
             }
-            valueRow("下次启动", value: "\(resolution(requested.highResolution))\n\(graphics(requested.compatibleGraphics))")
+            valueRow("下次启动", value: settingsDescription(requested))
             Toggle("高分辨率", isOn: preference(\.highResolution))
                 .disabled(instance.operation != nil)
             Toggle("兼容图形", isOn: preference(\.compatibleGraphics))
                 .disabled(instance.operation != nil || model.host != .appleSilicon)
+            Picker("安卓内存", selection: preference(\.memory)) {
+                ForEach(InstanceMemory.allCases, id: \.self) { memory in
+                    Text("\(memory.rawValue) GiB").tag(memory)
+                }
+            }
+            .disabled(instance.operation != nil)
             Toggle("低刷新率（即时）", isOn: preference(\.lowRefresh))
             if instance.isRunning {
                 Button("重启并应用设置") { model.applyPerformance(instanceID) }
@@ -76,10 +83,14 @@ struct DevicePerformancePanel: View {
 
     private var appliedSettings: String {
         if let applied = instance.appliedPerformance {
-            return "\(resolution(applied.highResolution))\n\(graphics(applied.compatibleGraphics))"
+            return settingsDescription(applied)
         }
         guard let diagnostics else { return "读取中…" }
         return diagnostics.display.physical ?? "—"
+    }
+
+    private func settingsDescription(_ settings: InstancePerformance) -> String {
+        "\(resolution(settings.highResolution))\n\(graphics(settings.compatibleGraphics))\n\(settings.memory.rawValue) GiB"
     }
 
     private var metricsSummary: some View {
@@ -139,7 +150,7 @@ struct DevicePerformancePanel: View {
         }
     }
 
-    private func preference(_ keyPath: WritableKeyPath<InstancePerformance, Bool>) -> Binding<Bool> {
+    private func preference<Value>(_ keyPath: WritableKeyPath<InstancePerformance, Value>) -> Binding<Value> {
         Binding {
             model.performance(for: instanceID)[keyPath: keyPath]
         } set: { selected in

@@ -40,11 +40,12 @@ struct InstanceState {
     let devicePairs: DevicePairStore
     let dataRoot: URL
     private var runtimes: [UUID: AndroidRuntime] = [:]
-    private let previewFrames = PreviewFrameCache()
+    private let previewFrames = PreviewFrameCache<PreviewFrame>()
     private var bootTasks: [UUID: Task<Void, Never>] = [:]
     private var environmentTask: Task<Void, Never>?
     private var installQueues: [UUID: [URL]] = [:]
     private var timer: Timer?
+    private var stoppedPolling = StoppedInstancePolling()
     private var polling = false
     private var runtimeRevision = 0
     private var appliedSDK: URL?
@@ -147,7 +148,8 @@ struct InstanceState {
         guard canExportInstanceBackup(id), let instance = (instances + archived).first(where: { $0.id == id }) else { return }
         let tuning = instance.tuning ?? performance(for: id)
         let metadata = InstanceBackup.Metadata(name: instance.name, host: host, highResolution: tuning.highResolution,
-                                               lowRefresh: tuning.lowRefresh, compatibleGraphics: tuning.compatibleGraphics)
+                                               lowRefresh: tuning.lowRefresh, compatibleGraphics: tuning.compatibleGraphics,
+                                               memory: tuning.memory)
         let source = dataRoot.appendingPathComponent("avd/\(instance.avdName).avd", isDirectory: true)
         exportingBackupID = id
         backupResult = nil
@@ -196,7 +198,7 @@ struct InstanceState {
                         suffix += 1
                     }
                     let tuning = InstancePerformance(highResolution: metadata.highResolution, lowRefresh: metadata.lowRefresh,
-                                                     compatibleGraphics: metadata.compatibleGraphics)
+                                                     compatibleGraphics: metadata.compatibleGraphics, memory: metadata.memory)
                     try registerInstance(ManagedInstance(id: id, name: name, avdName: avdName, port: port, tuning: tuning))
                     backupResult = "已导入新实例「\(name)」。"
                 } catch {
@@ -540,7 +542,8 @@ struct InstanceState {
         states[id]?.runtimeStatus = .booting
         try await runtime.start(showsEmulatorWindow: showsWindow,
                                 compactDisplay: !requested.highResolution,
-                                useHostGPU: host == .appleSilicon && !requested.compatibleGraphics)
+                                useHostGPU: host == .appleSilicon && !requested.compatibleGraphics,
+                                memory: requested.memory)
         states[id]?.appliedPerformance = requested
         states[id]?.showsEmulatorWindow = showsWindow
         states[id]?.runtimeStatus = .ready
@@ -596,9 +599,9 @@ struct InstanceState {
         }
     }
 
-    func previewFrame(for id: UUID, consumer: UUID) async throws -> CGImage {
+    func previewFrame(for id: UUID, consumer: UUID) async throws -> PreviewFrame {
         let runtime = try previewRuntime(for: id)
-        return try await previewFrames.frame(for: id, consumer: consumer) { try await runtime.previewImage() }
+        return try await previewFrames.frame(for: id, consumer: consumer) { try await runtime.capturePreviewFrame() }
     }
 
     func tapPreview(for id: UUID, x: Int, y: Int) async throws {
@@ -635,6 +638,7 @@ struct InstanceState {
                          operation: @escaping (AndroidRuntime) async throws -> Void) -> Task<Void, Never>? {
         guard !busy, exportingBackupID != id, environmentReady || !requiresReadySDK, let runtime = runtimes[id],
               state(for: id).operation == nil else { return nil }
+        stoppedPolling.reset(id)
         previewFrames.invalidate(id, cancellingCapture: true)
         states[id]?.installation = nil
         states[id]?.notice = nil
@@ -662,6 +666,11 @@ struct InstanceState {
         }
     }
 
+    func applicationBecameActive() async {
+        stoppedPolling = StoppedInstancePolling()
+        await pollInstances()
+    }
+
     private func pollInstances(duringRefresh: Bool = false) async {
         guard !runtimes.isEmpty, duringRefresh || (!busy && !polling) else { return }
         if !duringRefresh { polling = true }
@@ -669,12 +678,15 @@ struct InstanceState {
         let generation = runtimeRevision
         await withTaskGroup(of: (UUID, Int, InstanceStatus).self) { group in
             for (id, runtime) in runtimes where state(for: id).operation == nil {
+                guard duringRefresh || stoppedPolling.isDue(id) else { continue }
                 let revision = state(for: id).revision
                 group.addTask { (id, revision, await runtime.status()) }
             }
             for await (id, revision, status) in group {
                 guard generation == runtimeRevision, let state = states[id],
-                      state.revision == revision, state.runtimeStatus != status else { continue }
+                      state.revision == revision else { continue }
+                stoppedPolling.record(status, for: id)
+                guard state.runtimeStatus != status else { continue }
                 states[id]?.runtimeStatus = status
                 if status == .stopped {
                     states[id]?.appliedPerformance = nil

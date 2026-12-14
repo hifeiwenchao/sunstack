@@ -3,6 +3,13 @@ import XCTest
 @testable import SunstackCore
 
 final class InstanceBackupTests: XCTestCase {
+    func testLegacyBackupMemoryDefaultsToFourGiB() throws {
+        let legacy = Data(#"{"name":"旧实例","architecture":"appleSilicon","highResolution":false,"lowRefresh":true,"compatibleGraphics":false}"#.utf8)
+        let metadata = try JSONDecoder().decode(InstanceBackup.Metadata.self, from: legacy)
+        XCTAssertEqual(metadata.memory, .fourGiB)
+        XCTAssertTrue(metadata.lowRefresh)
+    }
+
     func testExportRejectsLockedInstance() throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -30,7 +37,7 @@ final class InstanceBackupTests: XCTestCase {
         try Data("2".utf8).write(to: source.appendingPathComponent("qemu-version.txt"))
         try Data("old host config".utf8).write(to: source.appendingPathComponent("hardware-qemu.ini"))
         let backup = root.appendingPathComponent("instance.sunstackbackup")
-        let metadata = InstanceBackup.Metadata(name: "雷速", host: .current, highResolution: true)
+        let metadata = InstanceBackup.Metadata(name: "雷速", host: .current, highResolution: true, memory: .threeGiB)
         try InstanceBackup.export(from: source, metadata: metadata, to: backup)
         let home = root.appendingPathComponent("new host/avd")
         let restored = home.appendingPathComponent("sunstack_new.avd")
@@ -43,6 +50,7 @@ final class InstanceBackupTests: XCTestCase {
         XCTAssertFalse(files.fileExists(atPath: restored.appendingPathComponent("hardware-qemu.ini").path))
         XCTAssertTrue(try String(contentsOf: home.appendingPathComponent("sunstack_new.ini"), encoding: .utf8).contains("path=\(restored.path)"))
         XCTAssertTrue(try String(contentsOf: restored.appendingPathComponent("config.ini"), encoding: .utf8).contains(sdk.image(for: .current).path))
+        XCTAssertTrue(try String(contentsOf: restored.appendingPathComponent("config.ini"), encoding: .utf8).contains("hw.ramSize=3072\n"))
         XCTAssertThrowsError(try InstanceBackup.restore(from: backup, in: home, avdName: "sunstack_new", sdk: sdk))
         var corrupt = try Data(contentsOf: backup)
         corrupt[corrupt.count - 1] ^= 0xff

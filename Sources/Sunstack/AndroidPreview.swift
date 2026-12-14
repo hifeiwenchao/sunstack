@@ -6,7 +6,7 @@ import SunstackCore
 struct AndroidPreview: View {
     let ready: Bool
     let navigationRequest: AndroidNavigationRequest?
-    let capture: () async throws -> CGImage
+    let capture: () async throws -> PreviewFrame
     let tap: (Int, Int) async throws -> Void
     let swipe: (Int, Int, Int, Int, Int) async throws -> Void
     let press: (AndroidKey) async throws -> Void
@@ -15,7 +15,7 @@ struct AndroidPreview: View {
     let reportMetrics: ((AndroidPreviewMetrics) -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var frame: CGImage?
+    @State private var frame: PreviewFrame?
     @State private var captureError: String?
     @State private var inputError: String?
     @State private var inputTask: Task<Void, Never>?
@@ -66,7 +66,7 @@ struct AndroidPreview: View {
     private var screen: some View {
         ZStack {
             AndroidPreviewSurface(
-                frame: frame,
+                frame: frame?.image,
                 activityChanged: { activity in
                     windowActivity = activity
                     if activity == .key { refreshDelay?.cancel() }
@@ -104,17 +104,22 @@ struct AndroidPreview: View {
     }
 
     private func refreshFrames() async {
-        var previousPixels: CFData?
         var unchangedFrames = 0
+        var previousInputRevision = inputRevision
         var sampleStart = ContinuousClock.now
         var sampleCaptures = 0
         while shouldRefresh && !Task.isCancelled {
             let capturedRevision = inputRevision
+            if capturedRevision != previousInputRevision {
+                unchangedFrames = 0
+                previousInputRevision = capturedRevision
+            }
             let pause: Duration
             do {
                 let captureStart = ContinuousClock.now
-                let image = try await capture()
+                let captured = try await capture()
                 guard shouldRefresh, !Task.isCancelled else { return }
+                let image = captured.image
                 if let reportMetrics {
                     let capturedAt = ContinuousClock.now
                     sampleCaptures += 1
@@ -127,19 +132,12 @@ struct AndroidPreview: View {
                         sampleCaptures = 0
                     }
                 }
-                let matchesPrevious: Bool
-                if image === frame {
-                    matchesPrevious = true
-                } else {
-                    let comparison = await Self.compareFrame(image, to: frame, previousPixels: previousPixels)
-                    guard shouldRefresh, !Task.isCancelled else { return }
-                    matchesPrevious = comparison.matches
-                    previousPixels = comparison.pixels
-                }
+                let matchesPrevious = if let frame { await Self.matches(captured, frame) } else { false }
+                guard shouldRefresh, !Task.isCancelled else { return }
                 if matchesPrevious {
-                    unchangedFrames = min(unchangedFrames + 1, PreviewCadence.staticFrameThreshold)
+                    unchangedFrames = min(unchangedFrames + 1, PreviewCadence.maximumUnchangedFrames)
                 } else {
-                    frame = image
+                    frame = captured
                     unchangedFrames = 0
                 }
                 captureError = nil
@@ -151,7 +149,6 @@ struct AndroidPreview: View {
             } catch {
                 guard shouldRefresh, !Task.isCancelled else { return }
                 frame = nil
-                previousPixels = nil
                 unchangedFrames = 0
                 captureError = error.localizedDescription
                 pause = .milliseconds(1500)
@@ -168,19 +165,8 @@ struct AndroidPreview: View {
         }
     }
 
-    private nonisolated static func compareFrame(_ image: CGImage, to previous: CGImage?, previousPixels: CFData?)
-    async -> (matches: Bool, pixels: CFData?) {
-        // Limit copying to the standard-size bitmap frames used by the Android screen.
-        guard !image.isMask, image.decode == nil, image.utType == nil,
-              image.bitsPerComponent == 8, image.bitsPerPixel == 32,
-              image.height > 0, image.bytesPerRow <= 16_777_216 / image.height,
-              let pixels = image.dataProvider?.data else { return (false, nil) }
-        guard let previous, let previousPixels,
-              image.width == previous.width, image.height == previous.height,
-              image.bytesPerRow == previous.bytesPerRow, image.bitmapInfo == previous.bitmapInfo,
-              image.colorSpace == previous.colorSpace, image.renderingIntent == previous.renderingIntent,
-              image.shouldInterpolate == previous.shouldInterpolate else { return (false, pixels) }
-        return (CFEqual(pixels, previousPixels), pixels)
+    private nonisolated static func matches(_ frame: PreviewFrame, _ previous: PreviewFrame) async -> Bool {
+        frame.matches(previous)
     }
 
     private func sendInput(_ action: @escaping () async throws -> Void) {

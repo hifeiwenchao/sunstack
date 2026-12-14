@@ -1,20 +1,19 @@
-import CoreGraphics
 import Foundation
 
 /// Shares an in-flight capture between views of the same device. Once delivered,
 /// only views displaying the frame need to keep its pixel buffer alive.
 @MainActor
-final class PreviewFrameCache {
+final class PreviewFrameCache<Frame: AnyObject> {
     private final class Entry {
         var consumers = Set<UUID>()
-        var capture: Task<CGImage, Error>?
-        weak var image: CGImage?
+        var capture: Task<Frame, Error>?
+        weak var image: Frame?
         var expires: ContinuousClock.Instant = .now
     }
 
     private var entries: [UUID: Entry] = [:]
 
-    func frame(for id: UUID, consumer: UUID, capture: @escaping () async throws -> CGImage) async throws -> CGImage {
+    func frame(for id: UUID, consumer: UUID, capture: @escaping () async throws -> Frame) async throws -> Frame {
         if let entry = entries[id] {
             if let pending = entry.capture {
                 entry.consumers.insert(consumer)

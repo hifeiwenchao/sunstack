@@ -13,6 +13,20 @@ struct InstancePerformance: Codable, Equatable {
     var highResolution = false
     var lowRefresh = false
     var compatibleGraphics = false
+    private var selectedMemory: InstanceMemory?
+
+    var memory: InstanceMemory {
+        get { selectedMemory ?? .fourGiB }
+        set { selectedMemory = newValue == .fourGiB ? nil : newValue }
+    }
+
+    init(highResolution: Bool = false, lowRefresh: Bool = false, compatibleGraphics: Bool = false,
+         memory: InstanceMemory = .fourGiB) {
+        self.highResolution = highResolution
+        self.lowRefresh = lowRefresh
+        self.compatibleGraphics = compatibleGraphics
+        self.memory = memory
+    }
 }
 
 struct InstanceCatalog: Codable {

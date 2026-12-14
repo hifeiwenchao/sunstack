@@ -9,14 +9,17 @@ public enum InstanceBackup {
         public let highResolution: Bool
         public let lowRefresh: Bool
         public let compatibleGraphics: Bool
+        private let selectedMemory: InstanceMemory?
+        public var memory: InstanceMemory { selectedMemory ?? .fourGiB }
 
         public init(name: String, host: HostArchitecture, highResolution: Bool = false,
-                    lowRefresh: Bool = false, compatibleGraphics: Bool = false) {
+                    lowRefresh: Bool = false, compatibleGraphics: Bool = false, memory: InstanceMemory = .fourGiB) {
             self.name = name
             architecture = host.rawValue
             self.highResolution = highResolution
             self.lowRefresh = lowRefresh
             self.compatibleGraphics = compatibleGraphics
+            selectedMemory = memory == .fourGiB ? nil : memory
         }
     }
 
@@ -141,7 +144,8 @@ public enum InstanceBackup {
         let ini = home.appendingPathComponent(avdName + ".ini")
         let localConfig = try AVDConfiguration.render(image: sdk.image(for: host).path + "/", architecture: host,
                                                        avdName: avdName, displayName: manifest.metadata.name,
-                                                       compactDisplay: !manifest.metadata.highResolution)
+                                                       compactDisplay: !manifest.metadata.highResolution,
+                                                       memory: manifest.metadata.memory)
         try localConfig.write(to: stagedAVD.appendingPathComponent("config.ini"), atomically: true, encoding: .utf8)
         let stagedINI = staging.appendingPathComponent("instance.ini")
         try "avd.ini.encoding=UTF-8\npath=\(destination.path)\ntarget=android-35\n"

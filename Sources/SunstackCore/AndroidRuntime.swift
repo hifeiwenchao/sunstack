@@ -130,7 +130,8 @@ public actor AndroidRuntime {
         let result = try await CommandRunner.run(try sdk.aapt(), ["dump", "badging", apk.path])
         return try APKInfo.parse(result.text)
     }
-    public func start(showsEmulatorWindow windowOverride: Bool? = nil, compactDisplay: Bool = false, useHostGPU: Bool = false) async throws {
+    public func start(showsEmulatorWindow windowOverride: Bool? = nil, compactDisplay: Bool = false,
+                      useHostGPU: Bool = false, memory: InstanceMemory = .fourGiB) async throws {
         guard !transitioning else { throw SunstackError("实例正在启动或停止，请稍后重试。") }
         transitioning = true
         defer { transitioning = false }
@@ -153,7 +154,7 @@ public actor AndroidRuntime {
         try Task.checkCancellation()
         let avd = avdDirectory
         guard !avd.path.contains("\n"), !avd.path.contains("\r") else { throw SunstackError("实例路径包含不支持的换行符。") }
-        try prepareData(compactDisplay: compactDisplay)
+        try prepareData(compactDisplay: compactDisplay, memory: memory)
         let output = try FileHandle(forWritingTo: emulatorLog)
         let process = Process()
         process.executableURL = sdk.emulator
@@ -187,7 +188,7 @@ public actor AndroidRuntime {
             throw error
         }
     }
-    private func prepareData(compactDisplay: Bool) throws {
+    private func prepareData(compactDisplay: Bool, memory: InstanceMemory) throws {
         let fm = FileManager.default
         try requireDataLayout()
         try fm.createDirectory(at: avdDirectory, withIntermediateDirectories: true)
@@ -195,7 +196,7 @@ public actor AndroidRuntime {
         defer { close(lock) }
         let ini = "avd.ini.encoding=UTF-8\npath=\(avdDirectory.path)\ntarget=android-35\n"
         try AVDConfiguration.render(image: sdk.image(for: host).path + "/", architecture: host,
-                                    avdName: avdName, displayName: displayName, compactDisplay: compactDisplay)
+                                    avdName: avdName, displayName: displayName, compactDisplay: compactDisplay, memory: memory)
             .write(to: avdDirectory.appendingPathComponent("config.ini"), atomically: true, encoding: .utf8)
         try ini.write(to: avdINI, atomically: true, encoding: .utf8)
         try Data().write(to: emulatorLog, options: .atomic)
@@ -410,15 +411,19 @@ public actor AndroidRuntime {
         return packages.contains("package:\(info.packageID)")
     }
     public func previewImage() async throws -> CGImage {
+        try await capturePreviewFrame().image
+    }
+
+    package func capturePreviewFrame() async throws -> PreviewFrame {
         let methods = [previewMethod] + ScreenCaptureMethod.allCases.filter { $0 != previewMethod }
         var captureError: Error = SunstackError("无法读取安卓画面。")
         for method in methods {
             try await requireOwned()
             do {
                 let data = try await captureData(using: method)
-                let image = try method.decode(data)
+                let frame = try method.decodeFrame(data)
                 previewMethod = method
-                return image
+                return frame
             } catch {
                 try Task.checkCancellation()
                 captureError = error
