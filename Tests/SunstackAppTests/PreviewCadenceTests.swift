@@ -2,56 +2,46 @@ import XCTest
 @testable import Sunstack
 
 final class PreviewCadenceTests: XCTestCase {
-    func testChangingKeyWindowTargetsAboutTenCapturesPerSecond() {
-        let result = simulate(mode: .key, changes: true)
-        XCTAssertGreaterThanOrEqual(result, 90)
-        XCTAssertLessThanOrEqual(result, 100)
-        print("10-second changing foreground simulation: \(result) captures")
+    func testChangingForegroundTargetsThirtyCapturesPerSecondWithinBudget() {
+        XCTAssertTrue((295...305).contains(simulate(mode: .key, changes: true)))
+        XCTAssertTrue((165...170).contains(simulate(mode: .key, changes: true, work: .milliseconds(55))))
     }
 
     func testStaticAndBackgroundKeepCaptureCountLow() {
-        let stalled = simulate(mode: .key, changes: false)
-        let visible = simulate(mode: .visible, changes: true)
-        let lowRefresh = simulate(mode: .lowRefresh, changes: true)
-        XCTAssertLessThanOrEqual(stalled, 17)
-        XCTAssertLessThanOrEqual(visible, 12)
-        XCTAssertLessThanOrEqual(lowRefresh, 12)
+        XCTAssertLessThanOrEqual(simulate(mode: .key, changes: false), 17)
+        XCTAssertLessThanOrEqual(simulate(mode: .visible, changes: true), 12)
+        XCTAssertLessThanOrEqual(simulate(mode: .lowRefresh, changes: true), 12)
         XCTAssertEqual(simulate(mode: .hidden, changes: true), 0)
-        print("10-second static foreground, visible background, and low-refresh simulations: \(stalled), \(visible), \(lowRefresh) captures")
     }
 
-    func testRecentInputTemporarilySpeedsUpStaticForeground() {
-        XCTAssertEqual(PreviewCadence.delay(mode: .key, unchangedFrames: 3, recentlyInteracted: true, work: .milliseconds(55)),
-                       .milliseconds(50))
-        XCTAssertEqual(PreviewCadence.delay(mode: .key, unchangedFrames: 3, recentlyInteracted: false, work: .milliseconds(55)),
-                       .milliseconds(750))
+    func testRecentInputBypassesBackoffOnlyInFocusedWindow() {
+        let delays = [PreviewCadence.Mode.key, .visible, .lowRefresh, .hidden].map {
+            PreviewCadence.delay(mode: $0, unchangedFrames: 12, recentlyInteracted: true, work: .milliseconds(8))
+        }
+        XCTAssertEqual(delays, [.milliseconds(25), .milliseconds(1400), .milliseconds(1600), nil])
     }
 
-    func testSlowCaptureDoesNotCauseAnOverlappingOrImmediateCapture() {
+    func testSlowCaptureStillYieldsBeforeNextCapture() {
         XCTAssertEqual(PreviewCadence.delay(mode: .key, unchangedFrames: 0, recentlyInteracted: false, work: .milliseconds(185)),
-                       .milliseconds(15))
+                       .milliseconds(4))
     }
 
     func testStaticForegroundProgressivelyBacksOffAndRecoversOnChanges() {
-        let delays = [3, 6, 12, 20].map {
-            PreviewCadence.delay(mode: .key, unchangedFrames: $0, recentlyInteracted: false, work: .milliseconds(55))
+        let delays = [2, 3, 6, 9, 12, 20, 0].map {
+            PreviewCadence.delay(mode: .key, unchangedFrames: $0, recentlyInteracted: false, work: .milliseconds(8))
         }
-        XCTAssertEqual(delays, [.milliseconds(750), .seconds(1), .milliseconds(1500), .milliseconds(1500)])
-        XCTAssertEqual(PreviewCadence.delay(mode: .key, unchangedFrames: 0, recentlyInteracted: false, work: .milliseconds(55)),
-                       .milliseconds(50))
-        XCTAssertEqual(PreviewCadence.delay(mode: .key, unchangedFrames: 20, recentlyInteracted: true, work: .milliseconds(55)),
-                       .milliseconds(50))
+        XCTAssertEqual(delays, [.milliseconds(25), .milliseconds(100), .milliseconds(400), .seconds(1),
+                                .milliseconds(1500), .milliseconds(1500), .milliseconds(25)])
     }
 
-    private func simulate(mode: PreviewCadence.Mode, changes: Bool) -> Int {
-        let frameWork = Duration.milliseconds(55)
+    private func simulate(mode: PreviewCadence.Mode, changes: Bool, work: Duration = .milliseconds(8)) -> Int {
         var elapsed = Duration.zero
         var captures = 0
         while elapsed < .seconds(10) {
-            guard let delay = PreviewCadence.delay(mode: mode, unchangedFrames: changes ? 0 : captures, recentlyInteracted: false,
-                                                  work: frameWork) else { break }
+            guard let delay = PreviewCadence.delay(mode: mode, unchangedFrames: changes ? 0 : captures,
+                                                  recentlyInteracted: false, work: work) else { break }
             captures += 1
-            elapsed += frameWork + delay
+            elapsed += work + delay
         }
         return captures
     }

@@ -6,7 +6,8 @@ let package = Package(
     platforms: [.macOS(.v13)],
     products: [.executable(name: "Sunstack", targets: ["Sunstack"])],
     targets: [
-        .target(name: "SunstackCore"),
+        .target(name: "CEmulatorPreview", linkerSettings: [.linkedLibrary("curl")]),
+        .target(name: "SunstackCore", dependencies: ["CEmulatorPreview"]),
         .executableTarget(
             name: "Sunstack",
             dependencies: ["SunstackCore"],

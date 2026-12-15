@@ -3,9 +3,7 @@ import Foundation
 enum EmulatorClipboard {
     static func token(for avd: String, directory: URL, serialPort: Int, grpcPort: Int) throws -> String {
         guard let emulator = RunningEmulator.find(avd: avd, directory: directory, serialPort: serialPort),
-              emulator.values["grpc.port"] == String(grpcPort),
-              let token = emulator.values["grpc.token"], !token.isEmpty,
-              token.range(of: #"\A[A-Za-z0-9._~+/-]+=*\z"#, options: .regularExpression) != nil else {
+              let token = emulator.grpcToken(on: grpcPort) else {
             throw SunstackError("无法连接此实例的剪贴板。请重启安卓实例后重试。")
         }
         return token

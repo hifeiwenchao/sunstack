@@ -19,13 +19,15 @@ enum PreviewCadence {
         case .lowRefresh:
             return .milliseconds(isStatic ? 1_600 : 850)
         case .key:
-            if isStatic && !recentlyInteracted {
+            // Short repeats are common during animations. Ease into idle polling.
+            if !recentlyInteracted {
                 if unchangedFrames >= maximumUnchangedFrames { return .milliseconds(1500) }
-                if unchangedFrames >= 6 { return .seconds(1) }
-                return .milliseconds(750)
+                if unchangedFrames >= 9 { return .seconds(1) }
+                if unchangedFrames >= 6 { return .milliseconds(400) }
+                if isStatic { return .milliseconds(100) }
             }
-            // Target a start-to-start interval. Keep a small yield after slower captures.
-            return max(.milliseconds(15), .milliseconds(105) - work)
+            // Include capture and comparison in the frame budget, even on slow devices.
+            return max(.milliseconds(4), .milliseconds(33) - work)
         }
     }
 }

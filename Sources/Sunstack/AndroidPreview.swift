@@ -15,7 +15,7 @@ struct AndroidPreview: View {
     let reportMetrics: ((AndroidPreviewMetrics) -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var frame: PreviewFrame?
+    @StateObject private var display = PreviewDisplay()
     @State private var captureError: String?
     @State private var inputError: String?
     @State private var inputTask: Task<Void, Never>?
@@ -66,10 +66,10 @@ struct AndroidPreview: View {
     private var screen: some View {
         ZStack {
             AndroidPreviewSurface(
-                frame: frame?.image,
+                display: display,
                 activityChanged: { activity in
                     windowActivity = activity
-                    if activity == .key { refreshDelay?.cancel() }
+                    if activity == .key { wakePreviewForInput() }
                 },
                 tap: { x, y in enqueue(.pointer { try await tap(x, y) }) },
                 swipe: { fromX, fromY, toX, toY, durationMS in
@@ -78,7 +78,7 @@ struct AndroidPreview: View {
                 press: enqueueKey,
                 insertText: enqueueText
             )
-            if frame == nil {
+            if !display.hasFrame {
                 placeholder
             }
         }
@@ -132,12 +132,12 @@ struct AndroidPreview: View {
                         sampleCaptures = 0
                     }
                 }
-                let matchesPrevious = if let frame { await Self.matches(captured, frame) } else { false }
+                let matchesPrevious = if let frame = display.frame { await Self.matches(captured, frame) } else { false }
                 guard shouldRefresh, !Task.isCancelled else { return }
                 if matchesPrevious {
                     unchangedFrames = min(unchangedFrames + 1, PreviewCadence.maximumUnchangedFrames)
                 } else {
-                    frame = captured
+                    display.frame = captured
                     unchangedFrames = 0
                 }
                 captureError = nil
@@ -148,7 +148,7 @@ struct AndroidPreview: View {
                 pause = delay
             } catch {
                 guard shouldRefresh, !Task.isCancelled else { return }
-                frame = nil
+                display.frame = nil
                 unchangedFrames = 0
                 captureError = error.localizedDescription
                 pause = .milliseconds(1500)
@@ -261,8 +261,21 @@ private enum PreviewWindowActivity {
     case hidden, visible, key
 }
 
+// Only placeholder transitions need a SwiftUI update. Send new images straight to AppKit.
+@MainActor
+private final class PreviewDisplay: ObservableObject {
+    @Published private(set) var hasFrame = false
+    weak var view: PreviewView?
+    var frame: PreviewFrame? {
+        didSet {
+            view?.image = frame?.image
+            if hasFrame != (frame != nil) { hasFrame = frame != nil }
+        }
+    }
+}
+
 private struct AndroidPreviewSurface: NSViewRepresentable {
-    let frame: CGImage?
+    let display: PreviewDisplay
     let activityChanged: (PreviewWindowActivity) -> Void
     let tap: (Int, Int) -> Void
     let swipe: (Int, Int, Int, Int, Int) -> Void
@@ -279,10 +292,8 @@ private struct AndroidPreviewSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ view: PreviewView, context: Context) {
-        if view.image !== frame {
-            view.image = frame
-            view.needsDisplay = true
-        }
+        display.view = view
+        view.image = display.frame?.image
         view.tap = tap
         view.swipe = swipe
         view.press = press
@@ -291,7 +302,9 @@ private struct AndroidPreviewSurface: NSViewRepresentable {
 }
 
 private final class PreviewView: NSView, NSTextInputClient {
-    var image: CGImage?
+    var image: CGImage? {
+        didSet { if oldValue !== image { needsDisplay = true } }
+    }
     var tap: ((Int, Int) -> Void)?
     var swipe: ((Int, Int, Int, Int, Int) -> Void)?
     var press: ((AndroidKey) -> Void)?
@@ -379,8 +392,12 @@ private final class PreviewView: NSView, NSTextInputClient {
         guard let image else { return }
         let rect = imageRect(for: image)
         guard !rect.isEmpty else { return }
-        NSImage(cgImage: image, size: .zero)
-            .draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState()
+        context.translateBy(x: rect.minX, y: rect.maxY)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(origin: .zero, size: rect.size))
+        context.restoreGState()
         if window?.firstResponder === self {
             NSColor.keyboardFocusIndicatorColor.setStroke()
             let outline = NSBezierPath(rect: rect.insetBy(dx: -1, dy: -1))

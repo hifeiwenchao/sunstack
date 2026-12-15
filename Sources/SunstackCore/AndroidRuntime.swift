@@ -36,6 +36,7 @@ public actor AndroidRuntime {
     private var transitioning = false
     private var pasting = false
     private var previewMethod = ScreenCaptureMethod.rawShell
+    private var nextDirectPreview = ContinuousClock.Instant.now
 
     public init(sdk: URL, host: HostArchitecture = .current, root: URL? = nil,
                 avdName: String? = nil, port: Int = 5582, displayName: String? = nil,
@@ -178,6 +179,7 @@ public actor AndroidRuntime {
         }
         emulatorProcess = process
         previewMethod = .rawShell
+        nextDirectPreview = .now
         try? logHandle?.close()
         logHandle = output
         do {
@@ -415,6 +417,15 @@ public actor AndroidRuntime {
     }
 
     package func capturePreviewFrame() async throws -> PreviewFrame {
+        if !transitioning, ContinuousClock.now >= nextDirectPreview {
+            do {
+                if let frame = try await captureDirectPreview() { return frame }
+            } catch {
+                try Task.checkCancellation()
+            }
+            // Retry after rotation settles or a replacement emulator becomes available.
+            nextDirectPreview = .now + .seconds(1)
+        }
         let methods = [previewMethod] + ScreenCaptureMethod.allCases.filter { $0 != previewMethod }
         var captureError: Error = SunstackError("无法读取安卓画面。")
         for method in methods {
@@ -430,6 +441,17 @@ public actor AndroidRuntime {
             }
         }
         throw captureError
+    }
+
+    private func captureDirectPreview() async throws -> PreviewFrame? {
+        let emulator = RunningEmulator.find(avd: avdName, directory: avdDirectory, serialPort: port)
+        guard let emulator, emulator.belongsToSDK(sdk), let token = emulator.grpcToken(on: clipboardPort) else { return nil }
+        let output = try await adb(["shell", "-T", "getprop ro.boot.qemu.avd_name; dumpsys input | grep 'Viewport INTERNAL: displayId=0,'"], timeout: 1)
+        guard AVDConfiguration.owns(output, expected: avdName), let viewport = EmulatorScreenshot.Viewport(output: output),
+              !transitioning else { return nil }
+        let frame = try await EmulatorScreenshot.capture(port: clipboardPort, token: token, viewport: viewport)
+        try Task.checkCancellation()
+        return transitioning ? nil : frame
     }
 
     private func captureData(using method: ScreenCaptureMethod) async throws -> Data {

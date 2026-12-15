@@ -5,6 +5,12 @@ struct RunningEmulator {
     let pid: pid_t
     let values: [String: String]
 
+    func grpcToken(on port: Int) -> String? {
+        guard values["grpc.port"] == String(port), let token = values["grpc.token"], !token.isEmpty,
+              token.range(of: #"\A[A-Za-z0-9._~+/-]+=*\z"#, options: .regularExpression) != nil else { return nil }
+        return token
+    }
+
     static func find(avd: String, directory: URL, serialPort: Int) -> Self? {
         let manager = FileManager.default
         let discovery = manager.homeDirectoryForCurrentUser
