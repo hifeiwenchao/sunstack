@@ -15,7 +15,10 @@ enum SunstackIcon {
 }
 
 struct SunstackApp: App {
+    @NSApplicationDelegateAdaptor(TelemetryAppDelegate.self) private var delegate
+    @Environment(\.openWindow) private var openWindow
     @Environment(\.scenePhase) private var phase
+    @State private var feedback = FeedbackModel()
     @StateObject private var model = AppModel()
     @StateObject private var deviceWindows = DeviceWindowLayout()
     var body: some Scene {
@@ -36,6 +39,9 @@ struct SunstackApp: App {
                     .keyboardShortcut("o")
                     .disabled(model.busy || !model.canChooseAPK)
             }
+            CommandGroup(replacing: .help) {
+                Button("意见反馈…") { openWindow(id: FeedbackView.sceneID) }
+            }
         }
 
         WindowGroup("安卓设备", id: AndroidDeviceWindow.sceneID, for: UUID.self) { $instanceID in
@@ -48,6 +54,16 @@ struct SunstackApp: App {
                 }
         }
         .defaultSize(width: 420, height: 760)
+        .commandsRemoved()
+
+        Settings {
+            TelemetrySettings(telemetry: delegate.telemetry)
+        }
+
+        Window("意见反馈", id: FeedbackView.sceneID) {
+            FeedbackView(model: feedback)
+        }
+        .windowResizability(.contentSize)
         .commandsRemoved()
     }
 }
