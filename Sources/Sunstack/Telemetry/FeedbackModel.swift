@@ -249,8 +249,7 @@ final class FeedbackModel: ObservableObject {
             if pending != nil && (400...499).contains(status) {
                 pending = nil
                 if status == 422 && !draft.images.isEmpty {
-                    await upload.invalidate()
-                    message = "请检查内容和截图，重新提交时会再次上传截图。"
+                    message = "请检查内容和截图，修正后可重试。只有失效的截图会重新上传。"
                 } else {
                     message = "提交被拒绝，请检查内容和邮箱后重试。"
                 }

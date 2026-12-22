@@ -69,8 +69,13 @@ struct TelemetryHTTP: Sendable {
         return (data, http)
     }
 
-    @discardableResult
-    func post(_ request: URLRequest) async throws -> Data {
+    static func retryDelay(after retries: Int, minimum: TimeInterval) -> TimeInterval {
+        let backoff: TimeInterval = retries == 0 ? 5 : 30
+        return max(minimum, backoff + Double.random(in: 0...1))
+    }
+
+    /// Classify transport failures for both the API and OSS before checking their distinct success responses.
+    func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
         let (data, response): (Data, HTTPURLResponse)
         do {
@@ -91,6 +96,12 @@ struct TelemetryHTTP: Sendable {
             let seconds = response.value(forHTTPHeaderField: "Retry-After").flatMap(UInt64.init) ?? 0
             throw Failure.transient(retryAfter: TimeInterval(seconds))
         }
+        return (data, response)
+    }
+
+    @discardableResult
+    func post(_ request: URLRequest) async throws -> Data {
+        let (data, response) = try await perform(request)
         let code = try? JSONDecoder().decode(Response.self, from: data).code
         guard response.statusCode == 200, code == 0 else {
             throw Failure.response(status: response.statusCode, code: code)

@@ -44,18 +44,33 @@ final class ScreenshotUploadTests: XCTestCase {
         }
         for index in [1, 2, 4] {
             let request = requests[index]
-            XCTAssertEqual(request.url?.absoluteString, "https://inbox.example.test")
+            XCTAssertEqual(request.url?.absoluteString, "https://sunstack.oss-cn-shanghai.aliyuncs.com")
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertFalse(request.httpShouldHandleCookies)
             let contentType = try XCTUnwrap(request.value(forHTTPHeaderField: "Content-Type"))
             let boundary = try XCTUnwrap(contentType.components(separatedBy: "boundary=").last)
             let data = try XCTUnwrap(request.httpBody)
-            XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("name=\"x-oss-security-token\"\r\n\r\ntest-token\r\n"))
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("name=\"x-oss-security-token\""))
             var ending = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"screenshot\"\r\nContent-Type: image/png\r\n\r\n".utf8)
             ending.append(image.data)
             ending.append(contentsOf: "\r\n--\(boundary)--\r\n".utf8)
             XCTAssertTrue(data.suffix(ending.count).elementsEqual(ending))
         }
+    }
+
+    func testDirectUploadRetriesTransientOSSFailureWithoutRequestingAnotherForm() async throws {
+        let uploadID = UUID()
+        let stub = TelemetryStub([
+            .init(200, try signedForms([uploadID])), .init(0), .init(201)
+        ])
+        let upload = ScreenshotUpload()
+        let receipts = try await upload.stage([image], using: stub.http, sleep: { _ in })
+        XCTAssertEqual(receipts.map(\.uploadID), [uploadID.uuidString.lowercased()])
+        let requests = await stub.requests
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests[0].url?.lastPathComponent, "oss_token")
+        XCTAssertEqual(requests[1].url?.absoluteString, "https://sunstack.oss-cn-shanghai.aliyuncs.com")
+        XCTAssertEqual(requests[2].url?.absoluteString, requests[1].url?.absoluteString)
     }
 
     func testInvalidBatchesAndInsecureDestinationsAreRejected() async throws {
@@ -73,13 +88,13 @@ final class ScreenshotUploadTests: XCTestCase {
         }
         let calls = await empty.requests
         XCTAssertTrue(calls.isEmpty)
-        for data in [try signedForms([UUID()], url: "http://inbox.example.test"),
+        for data in [try signedForms([UUID()], url: "http://sunstack.oss-cn-shanghai.aliyuncs.com"),
                      try signedForms([UUID()], url: "https://api.feiwenchao.com"),
                      try signedForms([UUID()], url: "https://127.0.0.1"),
                      try signedForms([UUID()], url: "https://bucket.localhost"),
-                     try signedForms([UUID()], url: "https://user@inbox.example.test"),
-                     try signedForms([UUID()], url: "https://inbox.example.test/?key=value"),
-                     try signedForms([UUID()], url: "https://inbox.example.test:8080"),
+                     try signedForms([UUID()], url: "https://user@sunstack.oss-cn-shanghai.aliyuncs.com"),
+                     try signedForms([UUID()], url: "https://sunstack.oss-cn-shanghai.aliyuncs.com/?key=value"),
+                     try signedForms([UUID()], url: "https://sunstack.oss-cn-shanghai.aliyuncs.com:8080"),
                      try signedForms([UUID()], expiry: .distantPast), try signedForms([])] {
             let stub = TelemetryStub([.init(200, data)])
             do {
@@ -156,27 +171,28 @@ final class ScreenshotUploadTests: XCTestCase {
     }
 
     @MainActor
-    func testAttachmentRejectionCanRestageButConflictRequiresNewRequest() async throws {
-        let initial = UUID(), replacement = UUID()
+    func testFieldCorrectionAfter422ReusesValidUploadsAndConflictRequiresNewRequest() async throws {
+        let initial = UUID()
         let stub = TelemetryStub([.init(200, try signedForms([initial])), .init(201),
                                   .init(422, Data(#"{"code":10422}"#.utf8)),
-                                  .init(200, try signedForms([replacement])), .init(201),
                                   .init(409, Data(#"{"code":10409}"#.utf8))])
         let model = FeedbackModel(http: stub.http)
         model.draft.content = "图文问题"
         model.draft.images = [image]
+        model.draft.email = "user@example.invalid"
         await model.submit(confirmedImages: true)?.value
         XCTAssertFalse(model.locked)
         XCTAssertNil(model.submit())
+        model.draft.email = ""
         await model.submit(confirmedImages: true)?.value
         XCTAssertTrue(model.conflict)
         XCTAssertNil(model.submit(confirmedImages: true))
         let calls = await stub.requests
-        XCTAssertEqual(calls.count, 6)
-        let first = try body(calls[2]), second = try body(calls[5])
+        XCTAssertEqual(calls.map { $0.url?.lastPathComponent }, ["oss_token", "", "submit", "submit"])
+        let first = try body(calls[2]), second = try body(calls[3])
         XCTAssertEqual(first["request_id"] as? String, second["request_id"] as? String)
         XCTAssertEqual(second["content"] as? String, "图文问题")
-        XCTAssertEqual(second["upload_ids"] as? [String], [replacement.uuidString.lowercased()])
+        XCTAssertEqual(second["upload_ids"] as? [String], [initial.uuidString.lowercased()])
         model.reset()
         XCTAssertFalse(model.conflict)
     }
@@ -288,7 +304,7 @@ final class ScreenshotUploadTests: XCTestCase {
         try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
     }
 
-    private func signedForms(_ ids: [UUID], url: String = "https://inbox.example.test",
+    private func signedForms(_ ids: [UUID], url: String = "https://sunstack.oss-cn-shanghai.aliyuncs.com",
                              expiry: Date = Date().addingTimeInterval(300)) throws -> Data {
         let date = ISO8601DateFormatter()
         let uploads: [[String: Any]] = ids.map { id in
@@ -297,8 +313,7 @@ final class ScreenshotUploadTests: XCTestCase {
              "fields": ["Content-Type": "image/png", "key": "incoming/screenshot.png", "Cache-Control": "no-store",
                         "success_action_status": "201", "x-oss-forbid-overwrite": "true",
                         "x-oss-signature-version": "OSS4-HMAC-SHA256", "x-oss-credential": "test",
-                        "x-oss-date": "20261221T000000Z", "policy": "test", "x-oss-signature": "example",
-                        "x-oss-security-token": "test-token"]]
+                        "x-oss-date": "20261221T000000Z", "policy": "test", "x-oss-signature": "example"]]
         }
         return try JSONSerialization.data(withJSONObject: ["code": 0, "data": ["uploads": uploads]])
     }

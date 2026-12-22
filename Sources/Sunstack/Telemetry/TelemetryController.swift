@@ -3,45 +3,40 @@ import Combine
 
 @MainActor
 final class TelemetryController: ObservableObject {
-    enum Category { case startup, diagnostics }
-
-    @Published private(set) var startupEnabled = false
     @Published private(set) var diagnosticsEnabled = false
+    @Published var showsDiagnosticPrompt = false
     @Published private(set) var saving = true
     @Published private(set) var storageError = false
 
     private let sender: TelemetrySender
-    private var launched = false
+    private var launchDate: Date?
+    private var installationID: UUID?
     private var terminated = false
     private var startupTask: Task<Void, Never>?
     private var diagnosticTask: Task<Void, Never>?
     private var expirationTask: Task<Void, Never>?
     private var diagnosticsAdded = false
     private var remainingDiagnostics = 5
-    var observeDiagnostics: ((Date?) -> Void)?
 
     init(sender: TelemetrySender = TelemetrySender(store: TelemetryStore())) {
         self.sender = sender
     }
 
     func start() async {
-        guard !launched, !terminated else { return }
-        launched = true
-        let launchDate = sender.now()
+        guard launchDate == nil, !terminated else { return }
+        let date = sender.now()
+        launchDate = date
         defer { saving = false }
         do {
-            guard let state = try await sender.store.read(), !terminated else { return }
-            startupEnabled = state.startupEnabled
-            diagnosticsEnabled = state.diagnosticsSince != nil
-            if startupEnabled, let event = TelemetryEvent.startup(at: launchDate) {
+            let state = try await sender.store.update(create: true) { $0.prepareForLaunch(at: date) }
+            guard !terminated else { return }
+            installationID = state.installationID
+            if let event = TelemetryEvent.startup(at: date) {
                 startupTask = Task {
                     _ = try? await sender.deliver(event, installationID: state.installationID)
                 }
             }
-            if let since = state.diagnosticsSince {
-                observeDiagnostics?(since)
-                await record([], since: since)
-            }
+            processDiagnostics(state, atLaunch: true)
         } catch {
             storageError = true
         }
@@ -50,11 +45,11 @@ final class TelemetryController: ObservableObject {
     func stop() {
         terminated = true
         startupTask?.cancel()
-        stopDiagnostics()
+        cancelDiagnostics()
     }
 
-    private func stopDiagnostics() {
-        observeDiagnostics?(nil)
+    private func cancelDiagnostics() {
+        showsDiagnosticPrompt = false
         diagnosticTask?.cancel()
         diagnosticTask = nil
         expirationTask?.cancel()
@@ -62,74 +57,77 @@ final class TelemetryController: ObservableObject {
         diagnosticsAdded = false
     }
 
-    func set(_ category: Category, enabled: Bool) async {
-        guard !saving, !terminated else { return }
+    func setDiagnosticsEnabled(_ enabled: Bool) async {
+        guard !saving, !terminated, let installationID else { return }
         saving = true
         defer { saving = false }
-        let date = sender.now()
+        showsDiagnosticPrompt = false
         if !enabled {
-            switch category {
-            case .startup:
-                startupTask?.cancel()
-                startupEnabled = false
-            case .diagnostics:
-                stopDiagnostics()
-                diagnosticsEnabled = false
-            }
+            diagnosticsEnabled = false
+            cancelDiagnostics()
         }
+        let date = sender.now()
         do {
-            let state = try await sender.store.update(create: enabled) { state in
-                switch category {
-                case .startup:
-                    state.startupEnabled = enabled
-                case .diagnostics:
-                    state.diagnosticsSince = enabled ? state.diagnosticsSince ?? date : nil
-                    state.enqueue([], at: date)
-                }
+            let state = try await sender.store.update(installationID: installationID) {
+                $0.setDiagnosticsEnabled(enabled, at: date)
             }
-            storageError = false
             guard !terminated else { return }
-            startupEnabled = state.startupEnabled
-            diagnosticsEnabled = state.diagnosticsSince != nil
-            if category == .diagnostics && enabled { observeDiagnostics?(state.diagnosticsSince) }
+            storageError = false
+            processDiagnostics(state)
         } catch {
             storageError = true
         }
     }
 
-    func record(_ events: [TelemetryEvent], since: Date) async {
-        guard diagnosticsEnabled, !terminated else { return }
+    func record(_ events: [TelemetryEvent]) async {
+        guard !terminated, let installationID else { return }
         let date = sender.now()
         do {
-            let state = try await sender.store.update { state in
-                guard state.diagnosticsSince == since else { return }
-                state.enqueue(events, at: date)
+            let state = try await sender.store.update(installationID: installationID) {
+                $0.enqueue(events, at: date)
             }
-            guard diagnosticsEnabled, !terminated, state.diagnosticsSince == since else { return }
-            scheduleExpiration(for: state)
-            guard !state.pending.isEmpty, remainingDiagnostics > 0 else { return }
-            if diagnosticTask != nil {
-                diagnosticsAdded = true
-                return
-            }
-            diagnosticTask = Task {
-                defer { if !Task.isCancelled { diagnosticTask = nil } }
-                do {
-                    try await drain(state)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    if !Task.isCancelled { storageError = true }
-                }
-            }
+            guard !terminated, !saving, !storageError else { return }
+            processDiagnostics(state)
         } catch {
             storageError = true
+        }
+    }
+
+    private func processDiagnostics(_ state: TelemetryStore.State, atLaunch: Bool = false) {
+        diagnosticsEnabled = state.diagnosticsEnabled
+        scheduleExpiration(for: state)
+        guard let first = state.pending.first, let launchDate else {
+            showsDiagnosticPrompt = false
+            return
+        }
+        guard diagnosticsEnabled else {
+            // MetricKit may deliver the previous session's diagnostics asynchronously after launch.
+            if atLaunch || first.timestamp < Int64(launchDate.timeIntervalSince1970) {
+                showsDiagnosticPrompt = state.shouldAskForDiagnostics(at: launchDate)
+            }
+            return
+        }
+        showsDiagnosticPrompt = false
+        guard remainingDiagnostics > 0 else { return }
+        if diagnosticTask != nil {
+            diagnosticsAdded = true
+            return
+        }
+        diagnosticTask = Task {
+            defer { if !Task.isCancelled { diagnosticTask = nil } }
+            do {
+                try await drain(state)
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled { storageError = true }
+            }
         }
     }
 
     private func drain(_ initial: TelemetryStore.State) async throws {
         var state = initial
-        while remainingDiagnostics > 0 {
+        while remainingDiagnostics > 0, state.diagnosticsEnabled {
             try Task.checkCancellation()
             guard let event = state.pending.first else {
                 // A MetricKit callback can finish enqueuing while the last removal is in flight.
@@ -138,7 +136,7 @@ final class TelemetryController: ObservableObject {
                     return
                 }
                 diagnosticsAdded = false
-                guard let latest = try await sender.store.read() else { return }
+                guard let latest = try await sender.store.read(), latest.installationID == initial.installationID else { return }
                 state = latest
                 continue
             }
@@ -149,20 +147,18 @@ final class TelemetryController: ObservableObject {
                 remainingDiagnostics = 0
                 return
             }
-            state = try await sender.store.update { current in
-                current.pending.removeAll { $0.id == event.id }
-            }
+            state = try await sender.store.update(installationID: initial.installationID) { $0.remove(event) }
         }
     }
 
     private func scheduleExpiration(for state: TelemetryStore.State) {
         expirationTask?.cancel()
-        guard let event = state.pending.first, let since = state.diagnosticsSince else { return }
+        guard let event = state.pending.first else { return }
         let delay = max(0, Double(event.expires + 1) - sender.now().timeIntervalSince1970)
         expirationTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled else { return }
-            await self?.record([], since: since)
+            await self?.record([])
         }
     }
 }

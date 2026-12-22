@@ -3,25 +3,72 @@ import Foundation
 
 actor TelemetryStore {
     struct State: Codable, Equatable, Sendable {
+        private struct DiagnosticScope: Codable, Equatable, Sendable {
+            let appID: String
+            let installationID: UUID
+        }
+
         private(set) var installationID = UUID()
-        var startupEnabled = false
-        var diagnosticsSince: Date?
-        var pending: [TelemetryEvent] = []
+        private var diagnosticScope: DiagnosticScope?
+        // Retain the existing opt-in across upgrades. Its date no longer limits backfill.
+        private var diagnosticsSince: Date?
+        private(set) var declinedAt: Date?
+        private(set) var pending: [TelemetryEvent] = []
         var retryAfter: Date?
 
-        mutating func enqueue(_ events: [TelemetryEvent], at date: Date) {
-            guard let since = diagnosticsSince else {
+        private var currentScope: DiagnosticScope {
+            DiagnosticScope(appID: TelemetryHTTP.appID, installationID: installationID)
+        }
+
+        var diagnosticsEnabled: Bool {
+            diagnosticScope == currentScope && diagnosticsSince != nil
+        }
+
+        func shouldAskForDiagnostics(at date: Date) -> Bool {
+            guard !diagnosticsEnabled, !pending.isEmpty else { return false }
+            guard let declinedAt else { return true }
+            return date.timeIntervalSince(declinedAt) >= 30 * 86_400
+        }
+
+        mutating func prepareForLaunch(at date: Date) {
+            // Legacy state lived in Sunstack's own directory with the installation ID.
+            if let diagnosticScope, diagnosticScope != currentScope {
+                diagnosticsSince = nil
+                declinedAt = nil
                 pending.removeAll()
                 retryAfter = nil
-                return
             }
-            let firstSecond = Int64(since.timeIntervalSince1970)
+            diagnosticScope = currentScope
+            enqueue([], at: date)
+        }
+
+        mutating func setDiagnosticsEnabled(_ enabled: Bool, at date: Date) {
+            diagnosticScope = currentScope
+            if enabled {
+                diagnosticsSince = date
+                enqueue([], at: date)
+            } else {
+                diagnosticsSince = nil
+                declinedAt = date
+                pending.removeAll()
+                retryAfter = nil
+            }
+        }
+
+        mutating func enqueue(_ events: [TelemetryEvent], at date: Date) {
+            // A delayed MetricKit callback must not restore logs cleared on refusal.
+            let clearedThrough = declinedAt.map { Int64($0.timeIntervalSince1970) } ?? -1
             var ids = Set<UUID>()
             pending = (pending + events).filter {
-                $0.kind != .startup && $0.timestamp >= firstSecond && $0.valid(at: date) && ids.insert($0.id).inserted
+                $0.kind != .startup && $0.timestamp > clearedThrough && $0.valid(at: date) && ids.insert($0.id).inserted
             }
             pending.sort { $0.timestamp < $1.timestamp }
             if pending.count > 20 { pending.removeFirst(pending.count - 20) }
+            if let retryAfter, retryAfter <= date { self.retryAfter = nil }
+        }
+
+        mutating func remove(_ event: TelemetryEvent) {
+            pending.removeAll { $0.id == event.id }
         }
     }
 
@@ -47,7 +94,8 @@ actor TelemetryStore {
 
     /// Lock a separate inode so replacing the state file is atomic across app processes.
     @discardableResult
-    func update(create: Bool = false, _ change: @Sendable (inout State) -> Void) throws -> State {
+    func update(create: Bool = false, installationID: UUID? = nil,
+                _ change: @Sendable (inout State) -> Void) throws -> State {
         if create {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
@@ -59,6 +107,7 @@ actor TelemetryStore {
         let previous = try read()
         guard previous != nil || create else { throw CocoaError(.fileNoSuchFile) }
         var state = previous ?? State()
+        if let installationID, installationID != state.installationID { throw CocoaError(.fileReadCorruptFile) }
         change(&state)
         if state != previous {
             try JSONEncoder().encode(state).write(to: file, options: .atomic)

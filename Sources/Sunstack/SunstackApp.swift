@@ -25,6 +25,7 @@ struct SunstackApp: App {
         WindowGroup("晴叠 Sunstack") {
             ContentView(model: model)
                 .environmentObject(deviceWindows)
+                .modifier(DiagnosticConsentPrompt(telemetry: delegate.telemetry))
                 .frame(minWidth: 720, minHeight: 540)
                 .onOpenURL { model.openAPK($0) }
         }

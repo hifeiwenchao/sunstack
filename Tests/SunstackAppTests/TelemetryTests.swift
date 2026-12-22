@@ -19,6 +19,10 @@ actor TelemetryStub {
     private var replies: [Response]
     private(set) var requests: [URLRequest] = []
 
+    var diagnostics: [URLRequest] {
+        requests.filter { $0.url?.lastPathComponent == "crash" }
+    }
+
     init(_ responses: [Response] = []) {
         replies = responses
     }
@@ -48,34 +52,21 @@ final class TelemetryTests: XCTestCase {
     }
 
     @MainActor
-    func testOnlyRealLaunchAfterOptInReportsOnceAndReusesInstallation() async throws {
+    func testEveryLaunchAutomaticallyReportsOnceAndReusesInstallation() async throws {
         let store = TelemetryStore(directory: directory)
         let transport = TelemetryStub()
         let sender = TelemetrySender(store: store, http: transport.http)
-        let first = TelemetryController(sender: sender)
-        await first.start()
-        XCTAssertFalse(first.startupEnabled)
-        XCTAssertFalse(first.diagnosticsEnabled)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
-        await first.set(.startup, enabled: true)
-        await first.start()
-        first.stop()
-        let initial = await transport.requests
-        XCTAssertTrue(initial.isEmpty)
-
         for count in 1...2 {
             let app = TelemetryController(sender: sender)
             await app.start()
             await app.start()
-            XCTAssertTrue(app.startupEnabled)
             XCTAssertFalse(app.diagnosticsEnabled)
-            try await waitUntil { await transport.requests.count == count }
-            if count == 2 { await app.set(.startup, enabled: false) }
+            XCTAssertFalse(app.showsDiagnosticPrompt)
+            let saved = try await store.read()
+            XCTAssertNotNil(saved?.installationID)
+            try await waitUntil { await transport.requests.count >= count }
             app.stop()
         }
-        let last = TelemetryController(sender: sender)
-        await last.start()
-        XCTAssertFalse(last.startupEnabled)
         let requests = await transport.requests
         XCTAssertEqual(requests.count, 2)
         let payloads = try requests.map(decode)
@@ -103,14 +94,15 @@ final class TelemetryTests: XCTestCase {
         }
     }
 
-    func testConcurrentFirstConsentUsesOneDurableIDAndPreservesBothSettings() async throws {
+    func testConcurrentFirstLaunchUsesOneDurableIDAndPreservesConsent() async throws {
         let root = directory
         let ids = try await withThrowingTaskGroup(of: UUID.self) { group in
             for i in 0..<10 {
                 group.addTask {
                     let store = TelemetryStore(directory: root)
                     let state = try await store.update(create: true) {
-                        if i.isMultiple(of: 2) { $0.startupEnabled = true } else { $0.diagnosticsSince = Date() }
+                        $0.prepareForLaunch(at: Date())
+                        if i == 0 { $0.setDiagnosticsEnabled(true, at: Date()) }
                     }
                     return state.installationID
                 }
@@ -121,8 +113,7 @@ final class TelemetryTests: XCTestCase {
         }
         let state = try await TelemetryStore(directory: directory).read()
         XCTAssertEqual(ids, [try XCTUnwrap(state?.installationID)])
-        XCTAssertEqual(state?.startupEnabled, true)
-        XCTAssertNotNil(state?.diagnosticsSince)
+        XCTAssertEqual(state?.diagnosticsEnabled, true)
     }
 
     @MainActor
@@ -131,10 +122,8 @@ final class TelemetryTests: XCTestCase {
         let transport = TelemetryStub()
         let app = TelemetryController(sender: TelemetrySender(store: TelemetryStore(directory: directory), http: transport.http))
         await app.start()
-        await app.set(.startup, enabled: true)
-        await app.set(.diagnostics, enabled: true)
+        await app.setDiagnosticsEnabled(true)
         XCTAssertTrue(app.storageError)
-        XCTAssertFalse(app.startupEnabled)
         XCTAssertFalse(app.diagnosticsEnabled)
         let requests = await transport.requests
         XCTAssertTrue(requests.isEmpty)
@@ -142,7 +131,7 @@ final class TelemetryTests: XCTestCase {
 
     func testStartupRetriesOriginalBodyOnlyTwiceAndRespectsServerDelay() async throws {
         let store = TelemetryStore(directory: directory)
-        let state = try await store.update(create: true) { $0.startupEnabled = true }
+        let state = try await store.update(create: true) { _ in }
         let event = try XCTUnwrap(TelemetryEvent(kind: .startup, date: date, version: "1.0+rc.2"))
         let clock = TestClock(date)
         let transport = TelemetryStub([.init(0), .init(429, Data(), retryAfter: 60), .init(503)])
@@ -163,7 +152,7 @@ final class TelemetryTests: XCTestCase {
 
     func testBusinessErrorsAndPermanentFailuresAreNotRetried() async throws {
         let store = TelemetryStore(directory: directory)
-        let state = try await store.update(create: true) { $0.startupEnabled = true }
+        let state = try await store.update(create: true) { _ in }
         let event = try XCTUnwrap(TelemetryEvent.startup(at: Date()))
         let replies: [TelemetryStub.Response] = [
             .init(200, Data(#"{"code":10422}"#.utf8)), .init(200, Data("bad".utf8)), .init(201), .init(302),
@@ -205,18 +194,195 @@ final class TelemetryTests: XCTestCase {
     }
 
     @MainActor
+    func testUpgradePreservesInstallationAndExplicitDiagnosticConsent() async throws {
+        struct LegacyState: Encodable {
+            let installationID = UUID()
+            let startupEnabled = false
+            let diagnosticsSince: Date
+            let pending: [TelemetryEvent]
+        }
+        let event = try XCTUnwrap(TelemetryEvent(kind: .hang, date: date, version: "0.1.0"))
+        let legacy = LegacyState(diagnosticsSince: date, pending: [event])
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent("state.json")
+        try JSONEncoder().encode(legacy).write(to: path)
+        let store = TelemetryStore(directory: directory)
+        let transport = TelemetryStub()
+        let now = date.addingTimeInterval(100)
+        let app = TelemetryController(sender: TelemetrySender(store: store, http: transport.http, now: { now }))
+        await app.start()
+        defer { app.stop() }
+        XCTAssertTrue(app.diagnosticsEnabled)
+        XCTAssertFalse(app.showsDiagnosticPrompt)
+        try await waitUntil { await transport.requests.count == 2 }
+        try await waitUntil { try await store.read()?.pending.isEmpty == true }
+        let requests = await transport.requests
+        XCTAssertEqual(Set(requests.compactMap { $0.url?.lastPathComponent }), ["report", "crash"])
+        for request in requests {
+            let body = try decode(request)
+            XCTAssertEqual(body["installation_id"] as? String, legacy.installationID.uuidString.lowercased())
+            XCTAssertNil(body["diagnosticScope"])
+            XCTAssertNil(body["diagnosticsSince"])
+            XCTAssertNil(body["declinedAt"])
+        }
+        XCTAssertFalse(try String(contentsOf: path, encoding: .utf8).contains("startupEnabled"))
+    }
+
+    @MainActor
+    func testFirstPendingDiagnosticsRequireConsentAndLaterLaunchBackfillsAutomatically() async throws {
+        let store = TelemetryStore(directory: directory)
+        let transport = TelemetryStub()
+        let clock = TestClock(date)
+        let sender = TelemetrySender(store: store, http: transport.http, now: { clock.now })
+        let first = TelemetryController(sender: sender)
+        await first.start()
+        XCTAssertFalse(first.showsDiagnosticPrompt)
+        clock.advance(60)
+        let event = try XCTUnwrap(TelemetryEvent(kind: .hang, date: clock.now, version: "1"))
+        await first.record([event])
+        XCTAssertFalse(first.showsDiagnosticPrompt)
+        try await waitUntil { await transport.requests.count == 1 }
+        first.stop()
+
+        clock.advance(60)
+        let second = TelemetryController(sender: sender)
+        await second.start()
+        XCTAssertTrue(second.showsDiagnosticPrompt)
+        XCTAssertFalse(second.diagnosticsEnabled)
+        let pending = try await store.read()
+        XCTAssertEqual(pending?.pending, [event])
+        let denied = try await sender.deliver(event, installationID: XCTUnwrap(pending?.installationID))
+        XCTAssertEqual(denied, .rejected)
+        let before = await transport.diagnostics
+        XCTAssertTrue(before.isEmpty)
+        await second.setDiagnosticsEnabled(true)
+        XCTAssertFalse(second.showsDiagnosticPrompt)
+        let saved = try await store.read()
+        XCTAssertEqual(saved?.diagnosticsEnabled, true)
+        try await waitUntil { try await store.read()?.pending.isEmpty == true }
+        second.stop()
+
+        let crash = try XCTUnwrap(TelemetryEvent(kind: .crash(type: nil, code: nil, signal: nil),
+                                                 date: clock.now, version: "2"))
+        try await store.update { $0.enqueue([crash], at: clock.now) }
+        let third = TelemetryController(sender: sender)
+        await third.start()
+        defer { third.stop() }
+        XCTAssertTrue(third.diagnosticsEnabled)
+        XCTAssertFalse(third.showsDiagnosticPrompt)
+        try await waitUntil { try await store.read()?.pending.isEmpty == true }
+        let reports = await transport.diagnostics
+        XCTAssertEqual(try reports.map { try decode($0)["event_id"] as? String },
+                       [event, crash].map { $0.id.uuidString.lowercased() })
+    }
+
+    @MainActor
+    func testRefusalClearsCurrentLogsAndManualConsentSendsOnlyNewValidLogsDuringCooldown() async throws {
+        let store = TelemetryStore(directory: directory)
+        let clock = TestClock(date)
+        let transport = TelemetryStub()
+        let sender = TelemetrySender(store: store, http: transport.http, now: { clock.now })
+        let first = TelemetryController(sender: sender)
+        await first.start()
+        let previous = try XCTUnwrap(TelemetryEvent(kind: .hang, date: date.addingTimeInterval(-60), version: "1"))
+        await first.record([previous])
+        XCTAssertTrue(first.showsDiagnosticPrompt)
+        await first.setDiagnosticsEnabled(false)
+        let declined = try await store.read()
+        XCTAssertEqual(declined?.declinedAt, date)
+        XCTAssertEqual(declined?.pending, [])
+        XCTAssertFalse(first.showsDiagnosticPrompt)
+        clock.advance(60)
+        let newEvent = try XCTUnwrap(TelemetryEvent(kind: .hang, date: clock.now, version: "2"))
+        await first.record([previous, newEvent])
+        try await waitUntil { await transport.requests.count == 1 }
+        first.stop()
+
+        clock.advance(86_400)
+        let second = TelemetryController(sender: sender)
+        await second.start()
+        defer { second.stop() }
+        XCTAssertFalse(second.showsDiagnosticPrompt)
+        XCTAssertFalse(second.diagnosticsEnabled)
+        try await waitUntil { await transport.requests.count == 2 }
+        let startupRequests = await transport.requests
+        XCTAssertTrue(startupRequests.allSatisfy { $0.url?.lastPathComponent == "report" })
+        let retained = try await store.read()
+        XCTAssertEqual(retained?.pending, [newEvent])
+        await second.setDiagnosticsEnabled(true)
+        try await waitUntil { try await store.read()?.pending.isEmpty == true }
+        let requests = await transport.diagnostics
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(try decode(XCTUnwrap(requests.first))["event_id"] as? String, newEvent.id.uuidString.lowercased())
+    }
+
+    @MainActor
+    func testCooldownBoundaryPrunesExpiredLogsBeforePromptAndResetsOnRepeatedRefusal() async throws {
+        let store = TelemetryStore(directory: directory)
+        let clock = TestClock(date)
+        let transport = TelemetryStub()
+        let sender = TelemetrySender(store: store, http: transport.http, now: { clock.now })
+        let refused = clock.now
+        let old = try XCTUnwrap(TelemetryEvent(kind: .hang, date: refused.addingTimeInterval(1), version: "1"))
+        try await store.update(create: true) {
+            $0.setDiagnosticsEnabled(false, at: refused)
+            $0.enqueue([old], at: refused)
+        }
+        clock.advance(30 * 86_400)
+        let expiredOnly = TelemetryController(sender: sender)
+        await expiredOnly.start()
+        XCTAssertFalse(expiredOnly.showsDiagnosticPrompt)
+        let cleared = try await store.read()
+        XCTAssertEqual(cleared?.pending, [])
+        expiredOnly.stop()
+
+        let valid = try XCTUnwrap(TelemetryEvent(kind: .hang, date: clock.now.addingTimeInterval(-60), version: "2"))
+        try await store.update { $0.enqueue([valid], at: clock.now) }
+        clock.advance(-1)
+        let early = TelemetryController(sender: sender)
+        await early.start()
+        XCTAssertFalse(early.showsDiagnosticPrompt)
+        XCTAssertFalse(early.diagnosticsEnabled)
+        early.stop()
+        clock.advance(1)
+        let due = TelemetryController(sender: sender)
+        await due.start()
+        XCTAssertTrue(due.showsDiagnosticPrompt)
+        XCTAssertFalse(due.diagnosticsEnabled)
+        await due.setDiagnosticsEnabled(false)
+        due.stop()
+        let latest = try await store.read()
+        XCTAssertEqual(latest?.declinedAt, clock.now)
+        XCTAssertEqual(latest?.pending, [])
+        clock.advance(60)
+        let next = try XCTUnwrap(TelemetryEvent(kind: .hang, date: clock.now, version: "3"))
+        try await store.update { $0.enqueue([next], at: clock.now) }
+        let again = TelemetryController(sender: sender)
+        await again.start()
+        defer { again.stop() }
+        XCTAssertFalse(again.showsDiagnosticPrompt)
+        let diagnostics = await transport.diagnostics
+        XCTAssertTrue(diagnostics.isEmpty)
+    }
+
+    @MainActor
     func testCrashWithoutStartupSurvivesFailureAndReplaysExactOccurrence() async throws {
         let store = TelemetryStore(directory: directory)
         let clock = TestClock(date)
         let transport = TelemetryStub([.init(503), .init(0), .init(429, retryAfter: 70)])
-        let sender = TelemetrySender(store: store, http: transport.http, now: { clock.now },
-                                     sleep: { clock.advance($0) })
+        let http = TelemetryHTTP { request in
+            if request.url?.lastPathComponent == "report" {
+                throw URLError(.serverCertificateUntrusted)
+            }
+            return try await transport.http.send(request)
+        }
+        let sender = TelemetrySender(store: store, http: http, now: { clock.now }, sleep: { clock.advance($0) })
         let app = TelemetryController(sender: sender)
         await app.start()
-        await app.set(.diagnostics, enabled: true)
+        await app.setDiagnosticsEnabled(true)
         let event = try XCTUnwrap(TelemetryEvent(kind: .crash(type: 1, code: 5, signal: 11), date: date,
             version: "1.2.3", build: "4", osVersion: "15.1", arch: .amd64, imageOffsets: [900, 404]))
-        await app.record([event], since: date)
+        await app.record([event])
         try await waitUntil { try await store.read()?.retryAfter == clock.now.addingTimeInterval(70) }
         app.stop()
         let waiting = try await store.read()
@@ -250,31 +416,32 @@ final class TelemetryTests: XCTestCase {
     }
 
     @MainActor
-    func testLimitPendingEventsAndOptOutClearsQueueAndRejectsOldSubscription() async throws {
+    func testLimitsQueueAndBackfillAndIgnoresDelayedPreRefusalLogs() async throws {
         let store = TelemetryStore(directory: directory)
         let transport = TelemetryStub()
         let clock = TestClock(date)
         let since = date.addingTimeInterval(-60)
         let events = (1...25).compactMap { TelemetryEvent(kind: .hang, date: since.addingTimeInterval(Double($0)), version: "2") }
-        let earlier = try XCTUnwrap(TelemetryEvent(kind: .hang, date: since.addingTimeInterval(-1), version: "2"))
+        let earlier = try XCTUnwrap(TelemetryEvent(kind: .hang, date: since.addingTimeInterval(-604_800), version: "2"))
         let start = date
         let state = try await store.update(create: true) {
-            $0.diagnosticsSince = since
+            $0.setDiagnosticsEnabled(true, at: since)
             $0.enqueue([earlier] + events + events, at: start)
         }
         XCTAssertEqual(state.pending, Array(events.suffix(20)))
         let app = TelemetryController(sender: TelemetrySender(store: store, http: transport.http, now: { clock.now }))
         await app.start()
         try await waitUntil { try await store.read()?.pending.count == 15 }
-        let requests = await transport.requests
+        let requests = await transport.diagnostics
         XCTAssertEqual(requests.count, 5)
         XCTAssertEqual(try decode(requests[0])["level"] as? String, "error")
-        await app.set(.diagnostics, enabled: false)
+        await app.setDiagnosticsEnabled(false)
         let disabled = try await store.read()
         XCTAssertEqual(disabled?.pending, [])
-        XCTAssertNil(disabled?.diagnosticsSince)
-        await app.set(.diagnostics, enabled: true)
-        await app.record(events, since: since)
+        XCTAssertEqual(disabled?.diagnosticsEnabled, false)
+        XCTAssertEqual(disabled?.declinedAt, date)
+        await app.setDiagnosticsEnabled(true)
+        await app.record(events)
         let again = try await store.read()
         XCTAssertEqual(again?.pending, [])
         app.stop()
@@ -299,8 +466,7 @@ final class TelemetryTests: XCTestCase {
         let since = Date()
         let event = try XCTUnwrap(TelemetryEvent(kind: .hang, date: since, version: "1"))
         try await store.update(create: true) {
-            $0.startupEnabled = true
-            $0.diagnosticsSince = since
+            $0.setDiagnosticsEnabled(true, at: since)
             $0.enqueue([event], at: since)
         }
         let gate = RequestGate()
@@ -311,15 +477,14 @@ final class TelemetryTests: XCTestCase {
         let app = TelemetryController(sender: TelemetrySender(store: store, http: http))
         await app.start()
         try await waitUntil { await gate.started == ["report", "crash"] }
-        await app.set(.diagnostics, enabled: false)
+        await app.setDiagnosticsEnabled(false)
         try await waitUntil { await gate.cancelled == ["crash"] }
         let state = try await store.read()
         XCTAssertEqual(state?.pending, [])
-        XCTAssertNil(state?.diagnosticsSince)
-        XCTAssertEqual(state?.startupEnabled, true)
-        await app.set(.startup, enabled: false)
-        try await waitUntil { await gate.cancelled == ["crash", "report"] }
+        XCTAssertEqual(state?.diagnosticsEnabled, false)
+        XCTAssertNotNil(state?.declinedAt)
         app.stop()
+        try await waitUntil { await gate.cancelled == ["crash", "report"] }
     }
 
     @MainActor
@@ -328,8 +493,7 @@ final class TelemetryTests: XCTestCase {
         let since = Date()
         let event = try XCTUnwrap(TelemetryEvent(kind: .hang, date: since, version: "1"))
         try await store.update(create: true) {
-            $0.startupEnabled = true
-            $0.diagnosticsSince = since
+            $0.setDiagnosticsEnabled(true, at: since)
             $0.enqueue([event], at: since)
         }
         let gate = RequestGate()
@@ -348,7 +512,7 @@ final class TelemetryTests: XCTestCase {
         try await waitUntil { await gate.cancelled == ["backoff", "crash"] }
         let state = try await store.read()
         XCTAssertEqual(state?.pending, [event])
-        XCTAssertEqual(state?.startupEnabled, true)
+        XCTAssertEqual(state?.diagnosticsEnabled, true)
     }
 
     @MainActor
@@ -358,15 +522,17 @@ final class TelemetryTests: XCTestCase {
         let since = Date().addingTimeInterval(-604_801)
         let event = try XCTUnwrap(TelemetryEvent(kind: .hang, date: since, version: "1"))
         try await store.update(create: true) {
-            $0.diagnosticsSince = since
+            $0.setDiagnosticsEnabled(true, at: since)
             $0.enqueue([event], at: since)
         }
         let app = TelemetryController(sender: TelemetrySender(store: store, http: stub.http))
         await app.start()
         let state = try await store.read()
         XCTAssertEqual(state?.pending, [])
+        XCTAssertFalse(app.showsDiagnosticPrompt)
+        try await waitUntil { await stub.requests.count == 1 }
         let requests = await stub.requests
-        XCTAssertTrue(requests.isEmpty)
+        XCTAssertEqual(requests.first?.url?.lastPathComponent, "report")
         app.stop()
     }
 
@@ -376,7 +542,7 @@ final class TelemetryTests: XCTestCase {
         let since = date
         let events = (0..<6).compactMap { _ in TelemetryEvent(kind: .hang, date: since, version: "1") }
         try await store.update(create: true) {
-            $0.diagnosticsSince = since
+            $0.setDiagnosticsEnabled(true, at: since)
             $0.enqueue(events, at: since)
         }
         let clock = TestClock(since.addingTimeInterval(604_800.8))
@@ -388,7 +554,7 @@ final class TelemetryTests: XCTestCase {
         try await waitUntil { try await store.read()?.pending.count == 1 }
         clock.advance(1)
         try await waitUntil { try await store.read()?.pending.isEmpty == true }
-        let requests = await transport.requests
+        let requests = await transport.diagnostics
         XCTAssertEqual(requests.count, 5)
     }
 
@@ -401,14 +567,14 @@ final class TelemetryTests: XCTestCase {
         let app = TelemetryController(sender: TelemetrySender(store: store, http: transport.http, now: { since }))
         await app.start()
         defer { app.stop() }
-        await app.set(.diagnostics, enabled: true)
+        await app.setDiagnosticsEnabled(true)
         await withTaskGroup(of: Void.self) { group in
             for event in events {
-                group.addTask { await app.record([event], since: since) }
+                group.addTask { await app.record([event]) }
             }
         }
         try await waitUntil { try await store.read()?.pending.isEmpty == true }
-        let requests = await transport.requests
+        let requests = await transport.diagnostics
         XCTAssertEqual(requests.count, events.count)
         let ids = try requests.map { try decode($0)["event_id"] as? String }
         XCTAssertEqual(Set(ids.compactMap { $0 }), Set(events.map { $0.id.uuidString.lowercased() }))

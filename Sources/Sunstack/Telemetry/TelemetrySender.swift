@@ -18,10 +18,8 @@ struct TelemetrySender: Sendable {
             try Task.checkCancellation()
             guard let state = try await store.read(), state.installationID == installationID,
                   event.valid(at: now()) else { return .rejected }
-            if startup {
-                guard state.startupEnabled else { return .rejected }
-            } else {
-                guard state.diagnosticsSince != nil, state.pending.contains(event) else { return .rejected }
+            if !startup {
+                guard state.diagnosticsEnabled, state.pending.contains(event) else { return .rejected }
                 if let deadline = state.retryAfter, deadline > now() {
                     guard deadline.timeIntervalSince1970 <= Double(event.expires) else { return .deferred }
                     try await sleep(max(0, deadline.timeIntervalSince(now())))
@@ -35,12 +33,11 @@ struct TelemetrySender: Sendable {
                 return .rejected
             } catch TelemetryHTTP.Failure.transient(let retryAfter) {
                 try Task.checkCancellation()
-                let backoff: TimeInterval = retries == 0 ? 5 : 30
-                let delay = max(retryAfter, backoff + Double.random(in: 0...1))
+                let delay = TelemetryHTTP.retryDelay(after: retries, minimum: retryAfter)
                 let resume = now().addingTimeInterval(delay)
                 if !startup {
-                    try await store.update { state in
-                        guard state.pending.contains(event) else { return }
+                    try await store.update(installationID: installationID) { state in
+                        guard state.diagnosticsEnabled, state.pending.contains(event) else { return }
                         state.retryAfter = max(state.retryAfter ?? .distantPast, resume)
                     }
                 }

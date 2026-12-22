@@ -10,40 +10,35 @@ final class TelemetryAppDelegate: NSObject, NSApplicationDelegate {
         let process = ProcessInfo.processInfo
         guard process.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1",
               !process.arguments.contains("--health-check") else { return }
-        telemetry.observeDiagnostics = { [weak self] in self?.subscribe(since: $0) }
-        Task { await telemetry.start() }
+        let observer = DiagnosticSubscriber { [weak telemetry] events in
+            await telemetry?.record(events)
+        }
+        subscriber = observer
+        Task {
+            await telemetry.start()
+            guard subscriber === observer, !telemetry.storageError else { return }
+            MXMetricManager.shared.add(observer)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        telemetry.stop()
-    }
-
-    private func subscribe(since: Date?) {
         if let subscriber { MXMetricManager.shared.remove(subscriber) }
         subscriber = nil
-        guard let since else { return }
-        let observer = DiagnosticSubscriber(since: since) { [weak telemetry] events in
-            await telemetry?.record(events, since: since)
-        }
-        subscriber = observer
-        MXMetricManager.shared.add(observer)
+        telemetry.stop()
     }
 }
 
 /// MetricKit can deliver a previous launch's diagnostics after an upgrade.
 final class DiagnosticSubscriber: NSObject, MXMetricManagerSubscriber {
-    private let since: Date
     private let receive: @MainActor @Sendable ([TelemetryEvent]) async -> Void
 
-    init(since: Date, receive: @escaping @MainActor @Sendable ([TelemetryEvent]) async -> Void) {
-        self.since = since
+    init(receive: @escaping @MainActor @Sendable ([TelemetryEvent]) async -> Void) {
         self.receive = receive
     }
 
     func didReceive(_ payloads: [MXDiagnosticPayload]) {
         var events: [TelemetryEvent] = []
-        // Exclude entire intervals overlapping a period without consent.
-        for payload in payloads where payload.timeStampBegin >= since {
+        for payload in payloads {
             for crash in payload.crashDiagnostics ?? [] {
                 let kind = TelemetryEvent.Kind.crash(type: crash.exceptionType?.intValue,
                                                       code: crash.exceptionCode?.int64Value, signal: crash.signal?.intValue)
