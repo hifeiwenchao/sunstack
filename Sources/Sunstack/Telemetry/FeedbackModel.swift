@@ -2,19 +2,6 @@ import Foundation
 import Combine
 
 struct FeedbackDraft {
-    enum Category: String, CaseIterable {
-        case bug, suggestion, other
-
-        var title: String {
-            switch self {
-            case .bug: return "问题"
-            case .suggestion: return "建议"
-            case .other: return "其他"
-            }
-        }
-    }
-
-    var category = Category.other
     var content = ""
     var email = ""
     var images: [ScreenshotUpload.Image] = []
@@ -42,7 +29,6 @@ struct FeedbackDraft {
         guard validationError == nil, hasText || !images.isEmpty, uploadIDs.count == images.count,
               Set(uploadIDs).count == uploadIDs.count else { throw TelemetryHTTP.Failure.rejected }
         var body: [String: Any] = ["app_id": TelemetryHTTP.appID, "request_id": requestID]
-        if category != .other { body["category"] = category.rawValue }
         if hasText { body["content"] = content }
         if !email.isEmpty { body["email"] = email }
         if !uploadIDs.isEmpty { body["upload_ids"] = uploadIDs }

@@ -39,12 +39,6 @@ struct FeedbackView: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Picker("反馈类型", selection: $model.draft.category) {
-                ForEach(FeedbackDraft.Category.allCases, id: \.self) { category in
-                    Text(category.title).tag(category)
-                }
-            }
-            .pickerStyle(.segmented)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("反馈内容")

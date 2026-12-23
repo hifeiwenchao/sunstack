@@ -149,7 +149,6 @@ final class ScreenshotUploadTests: XCTestCase {
         model.draft.content = " \n\t"
         XCTAssertNil(model.submit())
         model.draft.content = "请改善滚动\n第二行"
-        model.draft.category = .suggestion
         model.draft.email = "someone@example.com"
         await model.submit()?.value
         XCTAssertEqual(model.receipt, receipt)
@@ -161,10 +160,9 @@ final class ScreenshotUploadTests: XCTestCase {
         XCTAssertEqual(calls.count, 2)
         XCTAssertEqual(calls[0].url?.absoluteString, "https://api.feiwenchao.com/api/telemetry/v1/feedback/submit")
         let first = try body(calls[0]), second = try body(calls[1])
-        XCTAssertEqual(Set(first.keys), ["app_id", "request_id", "content", "email", "category"])
+        XCTAssertEqual(Set(first.keys), ["app_id", "request_id", "content", "email"])
         XCTAssertEqual(first["app_id"] as? String, "sunstack")
         XCTAssertEqual(first["content"] as? String, "请改善滚动\n第二行")
-        XCTAssertEqual(first["category"] as? String, "suggestion")
         XCTAssertEqual(first["email"] as? String, "someone@example.com")
         XCTAssertEqual(Set(second.keys), ["app_id", "request_id", "content"])
         XCTAssertNotEqual(first["request_id"] as? String, second["request_id"] as? String)
@@ -190,6 +188,8 @@ final class ScreenshotUploadTests: XCTestCase {
         let calls = await stub.requests
         XCTAssertEqual(calls.map { $0.url?.lastPathComponent }, ["oss_token", "", "submit", "submit"])
         let first = try body(calls[2]), second = try body(calls[3])
+        XCTAssertEqual(Set(first.keys), ["app_id", "request_id", "content", "email", "upload_ids"])
+        XCTAssertEqual(Set(second.keys), ["app_id", "request_id", "content", "upload_ids"])
         XCTAssertEqual(first["request_id"] as? String, second["request_id"] as? String)
         XCTAssertEqual(second["content"] as? String, "图文问题")
         XCTAssertEqual(second["upload_ids"] as? [String], [initial.uuidString.lowercased()])
